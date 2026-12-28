@@ -60,3 +60,7 @@ To isolate packaging differences, run this additional comparison. It checks each
 ```bash
 python3 -B tools/y2-build/compare_payloads.py "$out/one/rockbox_unsigned.apk" "$out/two/rockbox_unsigned.apk"
 ```
+
+## Licence checks and inventory
+
+The unsigned build also produces `player.cdx.json`, a CycloneDX 1.5 inventory of files and SHA-256 digests from the APK and its nested resource pack. It does not determine the licences of linked code, establish rights to assets or inventory a complete ROM. Pair it with the project rights register and the exact source commit. The build checks the original font and software licence files, theme credits and attribution link, and rejects the unused superuser classes. Run `python3 -B tools/y2-check/test_notices.py` for offline negative tests.

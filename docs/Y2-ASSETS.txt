@@ -1,0 +1,22 @@
+Rockbox Y2 · Artwork and font notices
+
+MacClassic and MacClassic-Dark
+Original MacClassic theme by Billy Blair. Based on the Apple Mac theme.
+The build list credits P Poorten for the 320 × 240 conversion.
+The original headers identify the Y1 port as rockbox-y1 and credit the
+dark conversion to “Assistant”. The adaptations include 480 × 360 scaling,
+extended text areas, a repositioned volume icon and inverted colours in
+the dark variant. Original source comments are preserved in the WPS files.
+Source: https://github.com/SPYCEMAGIC/rockbox-y1/tree/development/y2-player/wps
+Both themes declare Creative Commons Attribution-ShareAlike 3.0.
+https://creativecommons.org/licenses/by-sa/3.0/
+No endorsement by an upstream creator or device manufacturer is implied.
+
+Terminus Bold
+Copyright (C) 2020 Dimitar Toshkov Zhekov
+Reserved Font Name “Terminus Font”. SIL Open Font License 1.1.
+See fonts/COPYING-fonts.txt in this resource bundle.
+
+See docs/COPYING.txt and docs/LICENSES.txt for software terms and credits.
+Individual assets retain their own terms. This notice grants no rights
+to vendor software or trademarks.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Build the headless program from database.make's source set under macOS."""
+"""Build the headless program from database.make's source set on macOS or Linux."""
 import os
 from pathlib import Path
 import subprocess

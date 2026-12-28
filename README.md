@@ -14,7 +14,7 @@
 
 ## Run the offline checks
 
-Use macOS with Apple Clang and Python 3.11 or later. The runner uses temporary files and generated fixtures. No SDK, device, real library, vendor image or signing key is required.
+Use macOS with Apple Clang or Ubuntu 24.04 with Clang, its sanitizer runtime and the C development headers. Use Python 3.11 or later. The runner uses temporary files and generated fixtures. No SDK, device, real library, vendor image or signing key is required.
 
 ```sh
 python3 -B tools/y2-check/run.py

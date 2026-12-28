@@ -22,6 +22,7 @@
 
 <theme>
 Name: MacClassic
+Authors: Billy Blair, P Poorten (320x240), rockbox-y1 (480x360)
 # Original Description:
 # Theme Name: MacClassic
 # Notes: Based on the Apple Mac
@@ -87,6 +88,7 @@ ui viewport: -
 
 <theme>
 Name: MacClassic-Dark
+Authors: Billy Blair, P Poorten (320x240), rockbox-y1 (480x360)
 # Original Description:
 # Theme Name: MacClassic-Dark
 # Notes: Based on the Apple Mac

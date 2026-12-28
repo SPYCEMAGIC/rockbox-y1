@@ -45,4 +45,4 @@ git archive "$commit" | docker run --rm -i --pull never --platform linux/amd64 \
 git show "$commit:tools/y2-check/resources.py" >/dev/null
 [[ "$(git rev-parse HEAD)" == "$commit" ]]
 git diff --quiet "$commit" -- android/src/org/rockbox/RockboxService.java tools/y2-check/resources.py
-python3 -B tools/y2-check/resources.py "$out/rockbox_unsigned.apk"
+python3 -B tools/y2-check/resources.py --inventory "$out/rockbox_unsigned.apk" "$out/player.cdx.json"
