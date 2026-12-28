@@ -1,3 +1,11 @@
+# SPYCEMAGIC player fork
+
+**Working on the Innioasis Y2?** Start on [development/y2-player](https://github.com/SPYCEMAGIC/rockbox-y1/tree/development/y2-player) for current source, offline tests and the unsigned build guide. Use [Y2-Rockbox](https://github.com/SPYCEMAGIC/Y2-Rockbox) for issues, support and official release decisions. [Contributing](CONTRIBUTING.md) · [Private reporting](SECURITY.md)
+
+The default branch retains the upstream Y1 code and its historical instructions below. Those instructions are for a different player. Never apply Y1 firmware or installation commands to a Y2. Automatic APK publication has been removed from this fork’s maintained branches.
+
+---
+
 # Rockbox Android Fork for Innioasis Y1
 
 | <img src="./img/240p_menu.png" alt="Rockbox-240p Menu" width="75%"/> | <img src="./img/240p_wps.png" alt="Rockbox-240p WPS" width="75%"/> |
