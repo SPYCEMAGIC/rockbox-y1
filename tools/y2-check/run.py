@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix="y2-check-") as tmp:
                 "FAIL_RENAME", "BAD_READ", "BAD_OPEN", "BAD_SEEK", "PYTHONPATH")}
         subprocess.run([sys.executable, "-B", work / file, *args], cwd=root,
                        env=dict(env, CHECK_ROOT=str(root), **extra), check=True)
-    for file in ["roots.py", "book_tests.py", "chapters.py", "inject.py", "build.py"]:
+    for file in ["profile.py", "roots.py", "book_tests.py", "chapters.py", "inject.py", "build.py"]:
         run(file)
     run("test.py", "--count", "11000" if full else "20")
     if full:

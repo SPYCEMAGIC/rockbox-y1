@@ -4,6 +4,8 @@
 
 ## What changed on 28 December 2026
 
+* Development builds use their own version identity. Android application debugging is disabled. Legacy Y2 marker callbacks no longer install a crash handler or write snapshots to shared storage. Firmware USB debugging is controlled separately.
+
 * The Android database worker builds an inactive index and switches generations after validation. Legacy data remains in place. Tests cover interrupted writes and absent storage roots. Hardware still needs power-loss, card-removal and concurrent playback tests.
 * Audiobook work covers speed, chapter navigation, CUE and supported MP4 chapter metadata. QuickTime support requires a referenced chapter track with an unshifted timeline. File fallback asks before leaving the book.
 * The Android plugin list includes the folder selector and pitch viewer. Test installation and launch on a clean device profile before claiming a fix. The complete APK, private diagnostic services, boot images and theme pack are outside this branch.
