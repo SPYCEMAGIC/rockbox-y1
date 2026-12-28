@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -92,7 +93,8 @@ enum codec_status codec_run(void)
 
     stream_create(&input_stream,ci);
 
-    ci->seek_buffer(0);
+    if (!ci->seek_buffer(0))
+        return CODEC_ERROR;
 
     /* if qtmovie_read returns successfully, the stream is up to
      * the movie data, which can be used directly by the decoder */
@@ -202,11 +204,14 @@ enum codec_status codec_run(void)
 
         if (file_offset > 0 && file_offset != ci->curpos)
         {
-            ci->seek_buffer(file_offset);
+            if (!ci->seek_buffer(file_offset))
+                return CODEC_ERROR;
         }
 
         /* Request the required number of bytes from the input buffer */
         buffer=ci->request_buffer(&n, FAAD_BYTE_BUFFER_SIZE);
+        if (!buffer || !n)
+            return CODEC_ERROR;
 
         /* Decode one block - returned samples will be host-endian */
         ret = NeAACDecDecode(decoder, &frame_info, buffer, n);

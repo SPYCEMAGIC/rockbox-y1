@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -89,6 +90,19 @@ bool look_for_cuesheet_file(struct mp3entry *track_id3, struct cuesheet_file *cu
     /* DEBUGF("look for cue file\n"); */
     if (track_id3->has_embedded_cuesheet)
     {
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+        if (track_id3->embedded_cuesheet.encoding == CUE_FORMAT_MP4_CHPL ||
+            track_id3->embedded_cuesheet.encoding == CUE_FORMAT_MP4_QT)
+        {
+            /* A matching user-authored sidecar overrides Nero chapters. */
+            if (search_for_cuesheet(track_id3->path, cue_file))
+                return true;
+            const char *ext = strrchr(track_id3->path, '.');
+            if (!ext || (strcasecmp(ext, ".m4b") && strcasecmp(ext, ".m4a")))
+                return false;
+            cue_file->duration_ms = track_id3->length;
+        }
+#endif
         cue_file->pos = track_id3->embedded_cuesheet.pos;
         cue_file->size = track_id3->embedded_cuesheet.size;
         cue_file->encoding = track_id3->embedded_cuesheet.encoding;
@@ -199,6 +213,115 @@ static enum eCS_SUPPORTED_TAGS cuesheet_tag_get_option(const char *option)
 #undef CS_OPTN
 }
 
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+/* Keep complete UTF-8 scalars when shrinking a 255-byte title to MAX_NAME*3.
+ * Invalid sequences, embedded NULs and control characters are not displayed. */
+bool cue_decode_title(char *dst, size_t capacity, const unsigned char *src,
+                          size_t length)
+{
+    size_t used = 0;
+    for (size_t i = 0; i < length; )
+    {
+        unsigned c = src[i];
+        if (c < 0x20 || c == 0x7f || (c >= 0x80 && c < 0xc2) || c > 0xf4)
+            return false;
+        size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        if (n > length - i)
+            return false;
+        for (size_t j = 1; j < n; j++)
+            if ((src[i+j] & 0xc0) != 0x80)
+                return false;
+        if ((c == 0xe0 && src[i+1] < 0xa0) || (c == 0xed && src[i+1] >= 0xa0) ||
+            (c == 0xf0 && src[i+1] < 0x90) || (c == 0xf4 && src[i+1] >= 0x90))
+            return false;
+        if (i + n < capacity)
+            used = i + n;
+        i += n;
+    }
+    memcpy(dst, src, used);
+    dst[used] = '\0';
+    return true;
+}
+
+static bool read_chapter_bytes(int fd, size_t *left, void *buf, size_t n)
+{
+    if (n > *left || (n && read(fd, buf, n) != (ssize_t)n))
+        return false;
+    *left -= n;
+    return true;
+}
+
+/* Nero chpl full box. Timestamps use 100 ns units regardless of media
+ * timescale. Reject unsupported lists as a whole, never publish a prefix. */
+static bool parse_chpl(int fd, const struct cuesheet_file *file,
+                       struct cuesheet *cue)
+{
+    off_t end = filesize(fd);
+    if (!file->duration_ms || file->size < 14 || file->size > 9 + MAX_TRACKS*264 ||
+        file->pos <= 0 || file->pos > end || end - file->pos < file->size ||
+        lseek(fd, file->pos, SEEK_SET) != file->pos)
+        return false;
+
+    size_t left = file->size;
+    unsigned char buf[255];
+    if (!read_chapter_bytes(fd, &left, buf, 4) || buf[0] > 1 ||
+        buf[1] || buf[2] || buf[3])
+        return false;
+    if (buf[0] == 1 && !read_chapter_bytes(fd, &left, buf, 4))
+        return false;
+    if (!read_chapter_bytes(fd, &left, buf, 1))
+        return false;
+    unsigned count = buf[0];
+    if (!count || count > MAX_TRACKS || left < count * 9)
+        return false;
+
+    memset(cue, 0, sizeof(*cue));
+    strlcpy(cue->path, file->path, sizeof(cue->path));
+    strlcpy(cue->file, file->path, sizeof(cue->file));
+    const char *base = strrchr(file->path, '/');
+    base = base ? base + 1 : file->path;
+    cue_decode_title(cue->title, sizeof(cue->title), (const unsigned char *)base, strlen(base));
+
+    unsigned filled = 0;
+    for (unsigned i = 0; i < count; i++)
+    {
+        if (!read_chapter_bytes(fd, &left, buf, 9))
+            return false;
+        uint64_t ticks = 0;
+        for (int j = 0; j < 8; j++)
+            ticks = (ticks << 8) | buf[j];
+        uint64_t ms = ticks / 10000;
+        if (ms >= file->duration_ms || (filled && ms <= cue->tracks[filled-1].offset))
+            return false;
+
+        /* CUE navigation assumes track zero starts at zero. Preserve an
+         * unlabelled introduction without shifting the annotated times. */
+        if (!filled && ms)
+        {
+            if (count == MAX_TRACKS)
+                return false;
+            strlcpy(cue->tracks[filled].title, cue->title, sizeof(cue->title));
+            filled++;
+        }
+
+        struct cue_track_info *track = &cue->tracks[filled++];
+        track->offset = (unsigned long)ms;
+        unsigned n = buf[8];
+        if (!read_chapter_bytes(fd, &left, buf, n) ||
+            !cue_decode_title(track->title, sizeof(track->title), buf, n))
+            return false;
+        if (!track->title[0])
+            snprintf(track->title, sizeof(track->title), "#%u", i+1);
+    }
+
+    if (left)
+        return false;
+    cue->track_count = filled;
+    cue->curr_track = cue->tracks;
+    return true;
+}
+#endif
+
 /* parse cuesheet "cue_file" and store the information in "cue" */
 bool parse_cuesheet(struct cuesheet_file *cue_file, struct cuesheet *cue)
 {
@@ -216,6 +339,17 @@ bool parse_cuesheet(struct cuesheet_file *cue_file, struct cuesheet *cue)
         return false;
     if (cue_file->pos > 0)
     {
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+        if (cue_file->encoding == CUE_FORMAT_MP4_CHPL ||
+            cue_file->encoding == CUE_FORMAT_MP4_QT)
+        {
+            bool ok = cue_file->encoding == CUE_FORMAT_MP4_CHPL
+                    ? parse_chpl(fd, cue_file, cue)
+                    : parse_qt_chapters(fd, cue_file, cue);
+            close(fd);
+            return ok;
+        }
+#endif
         is_embedded = true;
         lseek(fd, cue_file->pos, SEEK_SET);
         bytes_left = cue_file->size;
@@ -422,7 +556,7 @@ static bool seek(unsigned long pos)
 int cue_find_current_track(struct cuesheet *cue, unsigned long curpos)
 {
     int i=0;
-    while (i < cue->track_count-1 && cue->tracks[i+1].offset < curpos)
+    while (i < cue->track_count-1 && cue->tracks[i+1].offset <= curpos)
         i++;
 
     cue->curr_track_idx = i;
@@ -596,12 +730,14 @@ void cue_draw_markers(struct screen *screen, struct cuesheet *cue,
                       int x, int y, int w, int h)
 {
     int i,xi;
-    unsigned long tracklen_seconds = tracklen/1000; /* duration in seconds */
+    if (!tracklen || w <= 0)
+        return;
 
     for (i=1; i < cue->track_count; i++)
     {
-        /* Convert seconds prior to multiplication to avoid overflow. */
-        xi = x + (w * (cue->tracks[i].offset/1000)) / tracklen_seconds;
+        if (cue->tracks[i].offset >= tracklen)
+            continue;
+        xi = x + (int)((uint64_t)w * cue->tracks[i].offset / tracklen);
         draw_veritcal_line_mark(screen, xi, y, h);
     }
 }

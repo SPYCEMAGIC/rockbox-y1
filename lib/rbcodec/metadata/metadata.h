@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -223,6 +224,8 @@ enum character_encoding {
     CHAR_ENC_UTF_8,
     CHAR_ENC_UTF_16_LE,
     CHAR_ENC_UTF_16_BE,
+    CUE_FORMAT_MP4_QT, /* Candidate track reference, verify when loading cues */
+    CUE_FORMAT_MP4_CHPL, /* Binary embedded chapter list with UTF-8 titles */
 };
 
 /* cache embedded cuesheet details */

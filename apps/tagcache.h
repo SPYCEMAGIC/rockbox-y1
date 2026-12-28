@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -214,6 +215,9 @@ void tagcache_start_scan(void);
 void tagcache_stop_scan(void);
 bool tagcache_update(void);
 bool tagcache_rebuild(void);
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+bool tagcache_scan_failed(void);
+#endif
 int tagcache_get_max_commit_step(void);
 #endif
 #endif

@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -1572,7 +1573,9 @@ static void buf_read_cuesheet(int handle_id)
     if (!cue || handle_id < 0)
         return;
 
-    bufread(handle_id, sizeof (struct cuesheet), cue);
+    /* The buffered pointer refers to its old allocation, not this copy. */
+    if (bufread(handle_id, sizeof(*cue), cue) == sizeof(*cue))
+        cue->curr_track = cue->tracks + cue->curr_track_idx;
 }
 
 /* Backend to peek/current/next track metadata interface functions -

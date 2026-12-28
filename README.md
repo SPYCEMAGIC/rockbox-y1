@@ -1,3 +1,31 @@
+# Rockbox for the Innioasis Y2 · player development
+
+**Source only.** This branch extends the [V2.5 player](https://github.com/SPYCEMAGIC/rockbox-y1/commit/573485e9903ee01d0039558c355bb259cb509e1e). It is under development and has no associated firmware download. For support, visit [Y2-Rockbox](https://github.com/SPYCEMAGIC/Y2-Rockbox). The original Y1 notes below describe the upstream fork.
+
+## What changed on 28 December 2026
+
+* The Android database worker builds an inactive index and switches generations after validation. Legacy data remains in place. Tests cover interrupted writes and absent storage roots. Hardware still needs power-loss, card-removal and concurrent playback tests.
+* Audiobook work covers speed, chapter navigation, CUE and supported MP4 chapter metadata. QuickTime support requires a referenced chapter track with an unshifted timeline. File fallback asks before leaving the book.
+* The Android plugin list includes the folder selector and pitch viewer. Test installation and launch on a clean device profile before claiming a fix. The complete APK, private diagnostic services, boot images and theme pack are outside this branch.
+
+## Run the offline checks
+
+Use macOS with Apple Clang and Python 3.11 or later. The runner uses temporary files and generated fixtures. No SDK, device, real library, vendor image or signing key is required.
+
+```sh
+python3 -B tools/y2-check/run.py
+python3 -B tools/y2-check/run.py --full
+```
+
+The second command adds two 11,000-track layouts and fault injection. Run only the entry point above. Internal probes assume a disposable working directory. These checks exercise host code and extracted callbacks. They cannot verify Android memory limits, installation, playback quality or persistence after physical power loss. Legacy compiler warnings are visible.
+
+## Contributing
+
+Base player changes on `development/y2-player` in this repository. Use a fork and a small pull request with a synthetic reproduction and the test result. Keep firmware, keys, user media, identifiers, logs and private dumps out of submissions. Preserve attribution and [Rockbox licensing](docs/COPYING) including [third-party notices](docs/LICENSES). New test harness files are GPL-2.0-or-later. SPYCEMAGIC maintains the official branch and approves releases. Contributors retain rights in their own contributions.
+
+---
+
+
 # Rockbox Android Fork for Innioasis Y1
 
 | <img src="./img/240p_menu.png" alt="Rockbox-240p Menu" width="75%"/> | <img src="./img/240p_wps.png" alt="Rockbox-240p WPS" width="75%"/> |

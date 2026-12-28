@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -1021,9 +1022,20 @@ static void tagtree_track_finish_event(unsigned short id, void *ev_data)
         return;
     }
 
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    /* A rebuild may have reused the buffered track's row number. Pin the
+     * generation and resolve its current path until all updates are queued. */
+    struct tagcache_search playing;
+    if (!tagcache_find_index(&playing, id3->path))
+        return;
+    tagcache_idx = playing.idx_id;
+#endif
     long lastplayed = tagcache_increase_serial();
     if (lastplayed < 0)
     {
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+        tagcache_search_finish(&playing);
+#endif
         logf("incorrect tc serial:%ld", lastplayed);
         return;
     }
@@ -1059,6 +1071,9 @@ static void tagtree_track_finish_event(unsigned short id, void *ev_data)
         logf("tagtree_track_finish_event: Save resume for %s: %lX %lX",
              str_or_empty(id3->title), elapsed, offset);
     }
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    tagcache_search_finish(&playing);
+#endif
 }
 
 int tagtree_export(void)

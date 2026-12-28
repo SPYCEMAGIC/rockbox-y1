@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 #ifdef ROCKBOX_HAS_LOGF
 logfdisp.c
 #endif
@@ -55,6 +56,9 @@ settings_list.c
 shortcuts.c
 status.c
 cuesheet.c
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+qt_chapters.c
+#endif
 talk.c
 tree.c
 #ifdef HAVE_TAGCACHE

@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -76,7 +77,8 @@ enum codec_status codec_run(void)
     ci->configure(DSP_SET_FREQUENCY, ci->id3->frequency);
     codec_set_replaygain(ci->id3);
 
-    ci->seek_buffer(0);
+    if (!ci->seek_buffer(0))
+        return CODEC_ERROR;
 
     stream_create(&input_stream,ci);
 
@@ -107,6 +109,7 @@ enum codec_status codec_run(void)
     /* Start from the beginning if we did not resume. */
     if (!did_resume) {
         i = 0;
+        lookup_table_idx = 0;
         samplesdone = 0;
     }
 
@@ -131,8 +134,17 @@ enum codec_status codec_run(void)
                 break;
         }
 
+        /* A chapter text track may precede or interrupt audio inside mdat.
+         * The demuxer's chunk table identifies the next audio sample. */
+        int offset = m4a_check_sample_offset(&demux_res, i, &lookup_table_idx);
+        if (offset > 0 && (off_t)offset != ci->curpos &&
+            !ci->seek_buffer((size_t)offset))
+            return CODEC_ERROR;
+
         /* Request the required number of bytes from the input buffer */
         buffer=ci->request_buffer(&n, ALAC_BYTE_BUFFER_SIZE);
+        if (!buffer || !n)
+            return CODEC_ERROR;
 
         /* Decode one block - returned samples will be host-endian */
         samplesdecoded=alac_decode_frame(&alac, buffer, outputbuffer, ci->yield);

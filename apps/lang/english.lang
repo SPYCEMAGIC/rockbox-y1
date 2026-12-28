@@ -1,3 +1,4 @@
+# Modified for the Y2 player, 2026-12-28. See the branch README and Git history.
 #             __________               __   ___.
 #   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
 #   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
@@ -17150,5 +17151,75 @@
   </dest>
   <voice>
     *: "Shutdown Device"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_AUDIOBOOK
+  desc: Audiobook controls in the playback context menu
+  user: core
+  <source>
+    *: "Audiobook"
+  </source>
+  <dest>
+    *: "Audiobook"
+  </dest>
+  <voice>
+    *: "Audiobook"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_BOOK_CHAPTERS
+  desc: Audiobook controls in the playback context menu
+  user: core
+  <source>
+    *: "Chapters"
+  </source>
+  <dest>
+    *: "Chapters"
+  </dest>
+  <voice>
+    *: "Chapters"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_BOOK_PREVIOUS
+  desc: Audiobook controls in the playback context menu
+  user: core
+  <source>
+    *: "Previous chapter"
+  </source>
+  <dest>
+    *: "Previous chapter"
+  </dest>
+  <voice>
+    *: "Previous chapter"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_BOOK_NEXT
+  desc: Audiobook controls in the playback context menu
+  user: core
+  <source>
+    *: "Next chapter"
+  </source>
+  <dest>
+    *: "Next chapter"
+  </dest>
+  <voice>
+    *: "Next chapter"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_BOOK_BOUNDARY
+  desc: Audiobook controls in the playback context menu
+  user: core
+  <source>
+    *: "No more chapters"
+  </source>
+  <dest>
+    *: "No more chapters"
+  </dest>
+  <voice>
+    *: "No more chapters"
   </voice>
 </phrase>

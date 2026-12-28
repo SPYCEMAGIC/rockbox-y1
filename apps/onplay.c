@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -19,12 +20,16 @@
  *
  ****************************************************************************/
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdbool.h>
 
 #include "debug.h"
+#ifdef Y2_PRIVATE_EVENTS
+#include <android/log.h>
+#endif
 #include "lcd.h"
 #include "audio.h"
 #include "menu.h"
@@ -706,6 +711,167 @@ static int browse_id3_wrapper(void)
     return GO_TO_PREVIOUS;
 }
 
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID)
+/* Audiobook controls use the playback engine's existing CUE and bookmark state. */
+static bool book_can_navigate(void)
+{
+    return (audio_status() & AUDIO_STATUS_PLAY) && !global_settings.party_mode
+           && !global_settings.prevent_skip;
+}
+
+static int book_chapters(void)
+{
+    if (!book_can_navigate())
+    {
+        splash(HZ, ID2P(LANG_FAILED));
+        return 0;
+    }
+
+    struct mp3entry *id3 = audio_current_track();
+    if (id3 && id3->cuesheet && id3->cuesheet->track_count > 0)
+        browse_cuesheet(id3->cuesheet);
+    else if (!global_settings.cuesheet)
+        splash(3 * HZ, "Enable Cuesheet Support and reopen the book");
+    else if (yesno_pop("No chapters found. Show playlist?"))
+        return wps_view_cur_playlist();
+    return 0;
+}
+
+/* Previous means the previous chapter even after several minutes of playback.
+ * Stay within a chaptered book at its ends. A book without a sheet follows
+ * the current playlist and its normal ordering and repeat policy. */
+static int book_skip(int direction)
+{
+    struct mp3entry *id3 = audio_current_track();
+    if (!id3 || !book_can_navigate())
+    {
+        splash(HZ, ID2P(LANG_FAILED));
+        return 0;
+    }
+    const struct cuesheet *cue = id3->cuesheet;
+    if (!cue || cue->track_count == 0)
+    {
+        if (!global_settings.cuesheet)
+        {
+            splash(3 * HZ, "Enable Cuesheet Support and reopen the book");
+            return 0;
+        }
+        if (!yesno_pop(direction > 0 ? "No chapters. Next file?" :
+                                      "No chapters. Previous file?"))
+            return 0;
+        if (!playlist_check(direction))
+            splash(HZ, ID2P(LANG_BOOK_BOUNDARY));
+        else if (direction > 0)
+            audio_next();
+        else
+            audio_prev();
+        return 0;
+    }
+
+    int current = 0;
+    while (current + 1 < cue->track_count &&
+           cue->tracks[current + 1].offset <= id3->elapsed)
+        current++;
+    int next = current + direction;
+    if (next < 0 || next >= cue->track_count)
+    {
+        splash(HZ, ID2P(LANG_BOOK_BOUNDARY));
+        return 0;
+    }
+    unsigned long position = cue->tracks[next].offset;
+    if ((id3->length && position >= id3->length) || position > LONG_MAX)
+    {
+        splash(HZ, ID2P(LANG_FAILED));
+        return 0;
+    }
+    audio_pre_ff_rewind();
+    audio_ff_rewind(position);
+#ifdef Y2_PRIVATE_EVENTS
+    __android_log_write(ANDROID_LOG_DEBUG, "Rockbox", "Y2 chapter seek requested");
+#endif
+    return 0;
+}
+
+static int book_next(void) { return book_skip(1); }
+static int book_previous(void) { return book_skip(-1); }
+
+static int book_speed(void)
+{
+    static const int rates[] = {75, 100, 110, 125, 150, 175, 200};
+    MENUITEM_STRINGLIST(speeds, ID2P(LANG_SPEED), NULL,
+                        "0.75x", "1.00x", "1.10x", "1.25x", "1.50x", "1.75x", "2.00x");
+    int current = GET_SPEED(sound_get_pitch(), dsp_get_timestretch());
+    int selected = 0;
+    for (int i = 1; i < (int)ARRAYLEN(rates); i++)
+        if (labs(current - rates[i] * PITCH_SPEED_PRECISION) <
+            labs(current - rates[selected] * PITCH_SPEED_PRECISION))
+            selected = i;
+
+    int choice = do_menu(&speeds, &selected, NULL, false);
+    if (choice < 0 || choice >= (int)ARRAYLEN(rates))
+        return 0;
+
+    /* Keep the existing pitch setting. Only the stretch factor changes. */
+    int32_t pitch = sound_get_pitch();
+    int32_t speed = rates[choice] * PITCH_SPEED_PRECISION;
+    int32_t stretch = GET_STRETCH(pitch, speed);
+    const struct mp3entry *id3 = audio_current_track();
+    /* tdspeed_update bypasses unsupported input rates without reporting it. */
+    if (!id3 || !(audio_status() & AUDIO_STATUS_PLAY) ||
+        stretch < STRETCH_MIN || stretch > STRETCH_MAX ||
+        (stretch != PITCH_SPEED_100 &&
+         (id3->frequency < 8000 || id3->frequency > 48000)))
+    {
+        splash(HZ, ID2P(LANG_FAILED));
+        return 0;
+    }
+    if (stretch == PITCH_SPEED_100 && !dsp_timestretch_available())
+        return 0;
+    if (!dsp_timestretch_available())
+        dsp_timestretch_enable(true);
+    if (!dsp_timestretch_available())
+    {
+        splash(HZ, ID2P(LANG_FAILED));
+        return 0;
+    }
+    dsp_set_timestretch(stretch);
+    if (dsp_get_timestretch() != stretch)
+    {
+        splash(HZ, ID2P(LANG_FAILED));
+        return 0;
+    }
+#ifdef Y2_PRIVATE_EVENTS
+    __android_log_write(ANDROID_LOG_DEBUG, "Rockbox", "Y2 speed accepted");
+#endif
+    global_settings.timestretch_enabled = true;
+    settings_save();
+    return 0;
+}
+
+static int book_cue_callback(int action, const struct menu_item_ex *item,
+                             struct gui_synclist *list)
+{
+    (void)item;
+    (void)list;
+    if (action == ACTION_EXIT_MENUITEM)
+        audio_set_cuesheet(global_settings.cuesheet);
+    return action;
+}
+
+MENUITEM_FUNCTION(book_speed_item, 0, ID2P(LANG_SPEED),
+                  book_speed, NULL, Icon_Audio);
+MENUITEM_FUNCTION(book_chapters_item, 0, ID2P(LANG_BOOK_CHAPTERS),
+                  book_chapters, NULL, Icon_Playlist);
+MENUITEM_FUNCTION(book_previous_item, 0, ID2P(LANG_BOOK_PREVIOUS),
+                  book_previous, NULL, Icon_NOICON);
+MENUITEM_FUNCTION(book_next_item, 0, ID2P(LANG_BOOK_NEXT),
+                  book_next, NULL, Icon_NOICON);
+MENUITEM_SETTING(book_cue_item, &global_settings.cuesheet, book_cue_callback);
+MAKE_ONPLAYMENU(book_menu, ID2P(LANG_AUDIOBOOK), NULL, Icon_Bookmark,
+                &book_speed_item, &book_chapters_item, &book_previous_item,
+                &book_next_item, &bookmark_menu, &book_cue_item);
+#endif
+
 /* CONTEXT_WPS items */
 MENUITEM_FUNCTION(browse_id3_item, MENU_FUNC_CHECK_RETVAL, ID2P(LANG_MENU_SHOW_ID3_INFO),
                   browse_id3_wrapper, NULL, Icon_NOICON);
@@ -1117,6 +1283,9 @@ MAKE_ONPLAYMENU( wps_onplay_menu, ID2P(LANG_ONPLAY_MENU_TITLE),
            onplaymenu_callback, Icon_Audio,
            &wps_playlist_menu, &cat_playlist_menu,
            &sound_settings, &playback_settings,
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID)
+           &book_menu,
+#endif
 #ifdef HAVE_TAGCACHE
            &rating_item,
 #endif

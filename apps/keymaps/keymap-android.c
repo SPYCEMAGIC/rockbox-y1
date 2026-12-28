@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -72,8 +73,8 @@ static const struct button_mapping button_context_wps[]  = {
     { ACTION_WPS_VOLUP,         BUTTON_VOL_UP|BUTTON_REPEAT,        BUTTON_NONE },
     { ACTION_WPS_VOLDOWN,       BUTTON_VOL_DOWN,                    BUTTON_NONE },
     { ACTION_WPS_VOLDOWN,       BUTTON_VOL_DOWN|BUTTON_REPEAT,      BUTTON_NONE },
-    { ACTION_WPS_VOLDOWN,       BUTTON_DPAD_UP|BUTTON_REL,          BUTTON_NONE },
-    { ACTION_WPS_VOLUP,         BUTTON_DPAD_DOWN|BUTTON_REL,        BUTTON_NONE },
+    /* Android queues both edges. Mirror the side keys: adjust on press
+     * and repeat only, never add a step on release. */
     { ACTION_WPS_VOLDOWN,       BUTTON_DPAD_UP|BUTTON_REPEAT,       BUTTON_NONE },
     { ACTION_WPS_VOLUP,         BUTTON_DPAD_DOWN|BUTTON_REPEAT,     BUTTON_NONE },
     { ACTION_WPS_VOLDOWN,       BUTTON_DPAD_UP,                     BUTTON_NONE },
@@ -182,6 +183,12 @@ static const struct button_mapping button_context_pitchscreen[]  = {
 
     { ACTION_PS_INC_SMALL, BUTTON_DPAD_RIGHT|BUTTON_REL,  BUTTON_NONE },
     { ACTION_PS_DEC_SMALL, BUTTON_DPAD_LEFT|BUTTON_REL,   BUTTON_NONE },
+    /* Match the Y2 wheel direction and Centre hold semantics of WPS. */
+    { ACTION_PS_DEC_BIG,     BUTTON_DPAD_UP|BUTTON_REL,        BUTTON_NONE },
+    { ACTION_PS_INC_BIG,     BUTTON_DPAD_DOWN|BUTTON_REL,      BUTTON_NONE },
+    { ACTION_PS_RESET,       BUTTON_DPAD_CENTER|BUTTON_REL,    BUTTON_DPAD_CENTER },
+    { ACTION_PS_TOGGLE_MODE, BUTTON_DPAD_CENTER|BUTTON_REPEAT, BUTTON_DPAD_CENTER },
+    { ACTION_PS_EXIT,        BUTTON_MENU|BUTTON_REL,           BUTTON_MENU },
     { ACTION_PS_EXIT,      BUTTON_BACK,                   BUTTON_NONE },
 
     LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_STD)

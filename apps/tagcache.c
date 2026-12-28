@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -86,6 +87,9 @@
 #include "dir.h"
 #include "pathfuncs.h"
 #include "debug.h"
+#ifdef Y2_PRIVATE_EVENTS
+#include <android/log.h>
+#endif
 #include "dircache.h"
 #include "errno.h"
 
@@ -195,6 +199,8 @@ static int copy_playlist_with_absolute_paths(const char *src, const char *dst)
 
 /* Temporary database containing new tags to be committed to the main db. */
 #define TAGCACHE_FILE_TEMP       "database_tmp.tcd"
+/* Never replay an interrupted rebuild as an incremental update. */
+#define TAGCACHE_FILE_REBUILD    "database_rebuild.tmp"
 
 /* The main database master index and numeric data. */
 #define TAGCACHE_FILE_MASTER     "database_idx.tcd"
@@ -228,7 +234,7 @@ static long tagcache_stack[(DEFAULT_STACK_SIZE + 0x4000)/sizeof(long)];
 static const char tagcache_thread_name[] = "tagcache";
 #endif
 
-/* Previous path when scanning directory tree recursively. */
+/* Current absolute path, owned by the scanner. */
 static char curpath[TAGCACHE_BUFSZ];
 /* Shared buffer for several build_index fns to reduce stack usage */
 static char build_idx_buf[TAGCACHE_BUFSZ];
@@ -525,13 +531,42 @@ static ssize_t read_tagfile_entry(int fd, struct tagfile_entry *buf)
     return ret;
 }
 
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID) && !defined(PLUGIN)
+/* Older index writers can ignore seeks and short writes. Any failure must
+ * veto publication even if the resulting headers appear self-consistent. */
+static char y2_root[sizeof(tc_stat.db_path)];
+static bool y2_io_failed;
+static bool y2_existing;
+static char y2_previous[sizeof(tc_stat.db_path)];
+#define Y2_REQUIRE_EXISTING y2_existing
+static off_t db_seek(int fd, off_t offset, int whence)
+{
+    off_t result = lseek(fd, offset, whence);
+    if (result < 0)
+        y2_io_failed = true;
+    return result;
+}
+
+static ssize_t db_write(int fd, const void *buf, size_t length)
+{
+    ssize_t n = write(fd, buf, length);
+    if (n < 0 || (size_t)n != length)
+        y2_io_failed = true;
+    return n;
+}
+#else
+#define db_write write
+#define db_seek lseek
+#define Y2_REQUIRE_EXISTING false
+#endif
+
 static ssize_t write_tagfile_entry(int fd, struct tagfile_entry *buf)
 {
     struct tagfile_entry e = *buf;
 
     swap_tagfile_entry(&e);
 
-    return write(fd, &e, sizeof(e));
+    return db_write(fd, &e, sizeof(e));
 }
 
 enum e_read_errors {
@@ -550,7 +585,7 @@ read_tagfile_entry_and_tag(int fd, struct tagfile_entry *tfe,
         return e_ENTRY_SIZEMISMATCH;
 
     long tag_length = tfe->tag_length;
-    if (tag_length >= bufsz)
+    if (tag_length < 0 || tag_length >= bufsz)
         return e_TAG_TOOLONG;
 
     if (tag_length > 0 && read(fd, buf, tag_length) != tag_length)
@@ -578,7 +613,7 @@ static ssize_t write_index_entries(int fd, struct index_entry *buf, size_t count
         struct index_entry e = *buf++;
         swap_index_entry(&e);
 
-        ssize_t rc = write(fd, &e, sizeof(e));
+        ssize_t rc = db_write(fd, &e, sizeof(e));
         if (rc < 0)
             return rc;
         ret += rc;
@@ -586,7 +621,7 @@ static ssize_t write_index_entries(int fd, struct index_entry *buf, size_t count
 
     return ret;
 #else
-    return write(fd, buf, sizeof(*buf) * count);
+    return db_write(fd, buf, sizeof(*buf) * count);
 #endif
 }
 
@@ -603,7 +638,7 @@ static ssize_t write_tagcache_header(int fd, struct tagcache_header *buf)
 {
     struct tagcache_header e = *buf;
     swap_tagcache_header(&e);
-    return write(fd, &e, sizeof(e));
+    return db_write(fd, &e, sizeof(e));
 }
 
 static ssize_t read_master_header(int fd, struct master_header *buf)
@@ -619,7 +654,7 @@ static ssize_t write_master_header(int fd, struct master_header *buf)
 {
     struct master_header e = *buf;
     swap_master_header(&e);
-    return write(fd, &e, sizeof(e));
+    return db_write(fd, &e, sizeof(e));
 }
 
 /*
@@ -629,14 +664,19 @@ static int NO_INLINE open_db_fd(const char* filename, int mode)
 {
     char buf[MAX_PATH];
 
+    const char *base = tc_stat.db_path;
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID) && !defined(PLUGIN)
+    if (!strcmp(filename, TAGCACHE_FILE_CHANGELOG) || !strcmp(filename, TAGCACHE_FILE_NOCOMMIT))
+        base = y2_root;
+#endif
     if(mode & O_CREAT)
     {
-        if (mkdir(tc_stat.db_path) < 0 && errno != EEXIST)
+        if (mkdir(base) < 0 && errno != EEXIST)
             return -1;
     }
 
     return open_pathfmt(buf, sizeof(buf), mode, "%s/%s",
-                        tc_stat.db_path, filename);
+                        base, filename);
 }
 
 static int NO_INLINE remove_db_file(const char* filename)
@@ -795,7 +835,7 @@ static bool update_master_header(void)
     myhdr.dirty = current_tcmh.dirty;
 
     /* Write it back */
-    lseek(fd, 0, SEEK_SET);
+    db_seek(fd, 0, SEEK_SET);
     write_master_header(fd, &myhdr);
     close(fd);
 
@@ -949,9 +989,9 @@ static long find_entry_disk(const char *filename_raw, bool localfd)
     check_again:
 
     if (last_pos > 0) /* pos gets cached to prevent reading from beginning */
-        pos = lseek(fd, last_pos, SEEK_SET);
+        pos = db_seek(fd, last_pos, SEEK_SET);
     else /* start back at beginning */
-        pos = lseek(fd, sizeof(struct tagcache_header), SEEK_SET);
+        pos = db_seek(fd, sizeof(struct tagcache_header), SEEK_SET);
 
     long tag_length = strlen(filename) + 1; /* include NULL */
 
@@ -963,8 +1003,16 @@ static long find_entry_disk(const char *filename_raw, bool localfd)
                 pos_history[i+1] = pos_history[i];
             pos_history[0] = pos;
 
-            if (read_tagfile_entry(fd, &tfe) != sizeof(struct tagfile_entry))
+            ssize_t read_size = read_tagfile_entry(fd, &tfe);
+            if (read_size != sizeof(struct tagfile_entry))
             {
+                if (read_size != 0 || pos != filesize(fd))
+                {
+                    if (localfd || fd != filenametag_fd)
+                        close(fd);
+                    last_pos = -1;
+                    return -3;
+                }
                 logf("size mismatch find entry");
                 break;
             }
@@ -992,7 +1040,7 @@ static long find_entry_disk(const char *filename_raw, bool localfd)
                     }
                 }
                 else
-                    lseek(fd, pos, SEEK_SET);
+                    db_seek(fd, pos, SEEK_SET);
 
             }
         }
@@ -1038,15 +1086,17 @@ bool tagcache_find_index(struct tagcache_search *tcs, const char *filename)
     /* NOTE: on ret==true you need to call tagcache_search_finish(tcs) yourself */
     int idx_id;
 
-    if (!tc_stat.ready)
-        return false;
-
-    idx_id = find_index(filename);
-    if (idx_id < 0)
+    if (!tc_stat.ready || read_lock)
         return false;
 
     if (!tagcache_search(tcs, tag_filename))
         return false;
+    idx_id = find_index(filename);
+    if (idx_id < 0)
+    {
+        tagcache_search_finish(tcs);
+        return false;
+    }
 
     tcs->entry_count = 0;
     tcs->idx_id = idx_id;
@@ -1086,7 +1136,7 @@ static bool get_index(int masterfd, int idxid,
             return false;
     }
 
-    lseek(masterfd, idxid * sizeof(struct index_entry)
+    db_seek(masterfd, idxid * sizeof(struct index_entry)
           + sizeof(struct master_header), SEEK_SET);
     if (read_index_entries(masterfd, idx, 1) != sizeof(struct index_entry))
     {
@@ -1141,7 +1191,7 @@ static bool write_index(int masterfd, int idxid, struct index_entry *idx)
     }
 #endif /* HAVE_TC_RAMCACHE */
 
-    lseek(masterfd, idxid * sizeof(struct index_entry)
+    db_seek(masterfd, idxid * sizeof(struct index_entry)
           + sizeof(struct master_header), SEEK_SET);
     if (write_index_entries(masterfd, idx, 1) != sizeof(struct index_entry))
     {
@@ -1220,7 +1270,7 @@ static bool retrieve(struct tagcache_search *tcs, IF_DIRCACHE(int idx_id,)
 
     if (!success && open_files(tcs, tag))
     {
-        lseek(tcs->idxfd[tag], seek, SEEK_SET);
+        db_seek(tcs->idxfd[tag], seek, SEEK_SET);
         switch (read_tagfile_entry_and_tag(tcs->idxfd[tag], &tfe, buf, bufsz))
         {
             case e_ENTRY_SIZEMISMATCH:
@@ -1580,7 +1630,7 @@ static bool check_clauses(struct tagcache_search *tcs,
                     tag = tag_filename;
 
                 int fd = tcs->idxfd[tag];
-                lseek(fd, seek, SEEK_SET);
+                db_seek(fd, seek, SEEK_SET);
 
                 switch (read_tagfile_entry_and_tag(fd, &tfe, str, bufsz))
                 {
@@ -1743,7 +1793,7 @@ static bool build_lookup_list(struct tagcache_search *tcs)
         tcs->masterfd = open_master_fd(&tcmh, false);
     }
 
-    lseek(tcs->masterfd, tcs->seek_pos * sizeof(struct index_entry) +
+    db_seek(tcs->masterfd, tcs->seek_pos * sizeof(struct index_entry) +
             sizeof(struct master_header), SEEK_SET);
 
     while (read_index_entries(tcs->masterfd, &entry, 1) == sizeof(struct index_entry))
@@ -1792,17 +1842,21 @@ static bool build_lookup_list(struct tagcache_search *tcs)
 }
 
 
-bool tagcache_search(struct tagcache_search *tcs, int tag)
+static bool begin_search(struct tagcache_search *tcs, int tag)
 {
     /* NOTE: call tagcache_search_finish(&tcs) when finished or BAD things may happen (TM) */
     struct tagcache_header tag_hdr;
     struct master_header   master_hdr;
     int i;
 
+    memset(tcs, 0, sizeof(struct tagcache_search));
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    if (read_lock)
+        return false;
+#else
     while (read_lock)
         sleep(1);
-
-    memset(tcs, 0, sizeof(struct tagcache_search));
+#endif
     if (tc_stat.commit_step > 0 || !tc_stat.ready)
         return false;
 
@@ -1838,7 +1892,11 @@ bool tagcache_search(struct tagcache_search *tcs, int tag)
         {
             tcs->idxfd[tcs->type] = open_tag_fd(&tag_hdr, tcs->type, false);
             if (tcs->idxfd[tcs->type] < 0)
+            {
+                close(tcs->masterfd);
+                tcs->masterfd = -1;
                 return false;
+            }
 
             tcs->entry_count = tag_hdr.entry_count;
         }
@@ -1853,6 +1911,18 @@ bool tagcache_search(struct tagcache_search *tcs, int tag)
     write_lock++;
 
     return true;
+}
+
+bool tagcache_search(struct tagcache_search *tcs, int tag)
+{
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID) && !defined(__PCTOOL__)
+    mutex_lock(&command_queue_mutex);
+    bool ok = begin_search(tcs, tag);
+    mutex_unlock(&command_queue_mutex);
+    return ok;
+#else
+    return begin_search(tcs, tag);
+#endif
 }
 
 void tagcache_search_set_uniqbuf(struct tagcache_search *tcs,
@@ -2036,7 +2106,7 @@ static bool get_next(struct tagcache_search *tcs, bool is_numeric, char *buf, lo
     }
 
     /* Seek stream to the correct position and continue to direct fetch. */
-    lseek(tcs->idxfd[tcs->type], tcs->position, SEEK_SET);
+    db_seek(tcs->idxfd[tcs->type], tcs->position, SEEK_SET);
 
     switch (read_tagfile_entry_and_tag(tcs->idxfd[tcs->type], &entry, buf, bufsz))
     {
@@ -2129,8 +2199,14 @@ void tagcache_search_finish(struct tagcache_search *tcs)
     tcs->ramsearch = false;
     tcs->valid = false;
     tcs->initialized = 0;
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID) && !defined(__PCTOOL__)
+    mutex_lock(&command_queue_mutex);
+#endif
     if (write_lock > 0)
         write_lock--;
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID) && !defined(__PCTOOL__)
+    mutex_unlock(&command_queue_mutex);
+#endif
 }
 
 #if defined(HAVE_TC_RAMCACHE) && defined(HAVE_DIRCACHE)
@@ -2228,12 +2304,60 @@ bool tagcache_fill_tags(struct mp3entry *id3, const char *filename)
 }
 #endif /* defined(HAVE_TC_RAMCACHE) && defined(HAVE_DIRCACHE) */
 
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+/* On a rebuild there is no live filename lookup in the new slot. If
+ * metadata fails, only skip the file when it was not previously indexed.
+ * Any error consulting the old list conservatively cancels the rebuild. */
+static bool check_event_queue(void);
+static bool y2_previously_indexed(const char *path)
+{
+    if (!y2_previous[0])
+        return false;
+    char name[MAX_PATH];
+    int fd = open_pathfmt(name, sizeof(name), O_RDONLY | O_NOFOLLOW,
+                          "%s/" TAGCACHE_FILE_INDEX, y2_previous, tag_filename);
+    if (fd < 0)
+        return true;
+    struct tagcache_header header;
+    struct tagfile_entry entry;
+    char text[TAGCACHE_BUFSZ];
+    bool keep = true;
+    if (read_tagcache_header(fd, &header) == sizeof(header) &&
+        header.magic == TAGCACHE_MAGIC && header.datasize >= 0 &&
+        filesize(fd) == (int64_t)sizeof(header) + header.datasize)
+    {
+        off_t end = filesize(fd);
+        while (!check_event_queue())
+        {
+            off_t pos = db_seek(fd, 0, SEEK_CUR);
+            if (pos < 0 || pos > end)
+                break;
+            if (pos == end)
+            {
+                keep = false;
+                break;
+            }
+            int rc = read_tagfile_entry_and_tag(fd, &entry, text, sizeof(text));
+            if (rc == e_SUCCESS_LEN_ZERO)
+                continue;
+            if (rc != e_SUCCESS || !strcmp(path, text))
+                break;
+            do_timed_yield();
+        }
+    }
+    return close(fd) != 0 || keep;
+}
+#endif
+
+static bool scan_write_failed;
+
 static inline void write_item(const char *item)
 {
     int len = strlen(item) + 1;
 
     data_size += len;
-    write(cachefd, item, len);
+    if (db_write(cachefd, item, len) != len)
+        scan_write_failed = true;
 }
 
 static int check_if_empty(char **tag)
@@ -2285,8 +2409,8 @@ static void NO_INLINE add_tagcache(char *path, unsigned long mtime)
                      O_WRONLY | O_APPEND | O_CREAT, 0666);
     if (logfd >= 0)
     {
-        write(logfd, path, strlen(path));
-        write(logfd, "\n", 1);
+        db_write(logfd, path, strlen(path));
+        db_write(logfd, "\n", 1);
         close(logfd);
     }
 #endif /* SIMULATOR */
@@ -2313,7 +2437,14 @@ static void NO_INLINE add_tagcache(char *path, unsigned long mtime)
 
     /* Be sure the entry doesn't exist. */
     if (filenametag_fd >= 0 && idx_id < 0)
+    {
         idx_id = find_entry_disk(path, false);
+        if (Y2_REQUIRE_EXISTING && idx_id < 0 && idx_id != -4)
+        {
+            scan_write_failed = true;
+            return;
+        }
+    }
 
     /* Check if file has been modified. */
     if (idx_id >= 0)
@@ -2326,6 +2457,7 @@ static void NO_INLINE add_tagcache(char *path, unsigned long mtime)
         if (!get_index(-1, idx_id, &idx, true))
         {
             logf("failed to retrieve index entry");
+            scan_write_failed = true;
             return ;
         }
 
@@ -2335,24 +2467,32 @@ static void NO_INLINE add_tagcache(char *path, unsigned long mtime)
             return ;
         }
 
-        /* Metadata might have been changed. Delete the entry. */
+    }
+
+    /* Never drop the previous entry when replacement metadata cannot load. */
+    memset(&entry, 0, sizeof(struct temp_file_entry));
+    memset(&tracknumfix, 0, sizeof(tracknumfix));
+    ret = get_metadata_ex(&id3, -1, path, METADATA_EXCLUDE_ID3_PATH);
+    if (!ret)
+    {
+        if (idx_id >= 0
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+            || y2_previously_indexed(path)
+#endif
+            )
+            scan_write_failed = true;
+        return;
+    }
+
+    if (idx_id >= 0)
+    {
         logf("Re-adding: %s", path);
         if (!delete_entry(idx_id))
         {
             logf("delete_entry failed: %d", idx_id);
+            scan_write_failed = true;
             return ;
         }
-    }
-
-    /*memset(&id3, 0, sizeof(struct mp3entry)); -- get_metadata does this for us */
-    memset(&entry, 0, sizeof(struct temp_file_entry));
-    memset(&tracknumfix, 0, sizeof(tracknumfix));
-    ret = get_metadata_ex(&id3, -1, path, METADATA_EXCLUDE_ID3_PATH);
-
-    if (!ret)
-    {
-        logf("get_metadata fail: %s", path);
-        return ;
     }
 
     logf("-> %s", path);
@@ -2403,7 +2543,8 @@ static void NO_INLINE add_tagcache(char *path, unsigned long mtime)
     entry.data_length = offset;
 
     /* Write the header */
-    write(cachefd, &entry, sizeof(struct temp_file_entry));
+    if (db_write(cachefd, &entry, sizeof(entry)) != sizeof(entry))
+        scan_write_failed = true;
 
     /* And tags also... Correct order is critical */
     write_item(path);
@@ -2582,7 +2723,7 @@ static int tempbuf_sort(int fd)
             idlist = idlist->next;
         }
 
-        index[i].seek = lseek(fd, 0, SEEK_CUR);
+        index[i].seek = db_seek(fd, 0, SEEK_CUR);
         length = strlen(index[i].str) + 1;
         fe.tag_length = length;
         fe.idx_id = index[i].idx_id;
@@ -2602,7 +2743,7 @@ static int tempbuf_sort(int fd)
             return -1;
         }
 
-        if (write(fd, index[i].str, length) != length)
+        if (db_write(fd, index[i].str, length) != length)
         {
             logf("tempbuf_sort: write error #2");
             return -2;
@@ -2610,7 +2751,7 @@ static int tempbuf_sort(int fd)
 
         /* Write some padding. */
         if (fe.tag_length - length > 0)
-            write(fd, "XXXXXXXX", fe.tag_length - length);
+            db_write(fd, "XXXXXXXX", fe.tag_length - length);
     }
 
     return i;
@@ -2650,12 +2791,12 @@ static bool build_numeric_indices(struct tagcache_header *h, int tmpfd)
     max_entries = tempbuf_size / sizeof(struct temp_file_entry) - 1;
 
     logf("Building numeric indices...");
-    lseek(tmpfd, sizeof(struct tagcache_header), SEEK_SET);
+    db_seek(tmpfd, sizeof(struct tagcache_header), SEEK_SET);
 
     if ( (masterfd = open_master_fd(&tcmh, true)) < 0)
         return false;
 
-    masterfd_pos = lseek(masterfd, tcmh.tch.entry_count * sizeof(struct index_entry),
+    masterfd_pos = db_seek(masterfd, tcmh.tch.entry_count * sizeof(struct index_entry),
                          SEEK_CUR);
     if (masterfd_pos < 0)
     {
@@ -2683,7 +2824,7 @@ static bool build_numeric_indices(struct tagcache_header *h, int tmpfd)
                 return false;
             }
 
-            datastart = lseek(tmpfd, 0, SEEK_CUR);
+            datastart = db_seek(tmpfd, 0, SEEK_CUR);
 
             /**
              * Read string data from the following tags:
@@ -2696,7 +2837,7 @@ static bool build_numeric_indices(struct tagcache_header *h, int tmpfd)
              * and stored back to the data offset field kept in memory.
              */
 #define tmpdb_read_string_tag(tag) \
-    lseek(tmpfd, tfe->tag_offset[tag], SEEK_CUR); \
+    db_seek(tmpfd, tfe->tag_offset[tag], SEEK_CUR); \
     if ((unsigned long)tfe->tag_length[tag] > (unsigned long)build_idx_bufsz) \
     { \
         logf("read fail: buffer overflow"); \
@@ -2714,7 +2855,7 @@ static bool build_numeric_indices(struct tagcache_header *h, int tmpfd)
     str_setlen(build_idx_buf, tfe->tag_length[tag]); \
     \
     tfe->tag_offset[tag] = crc_32(build_idx_buf, strlen(build_idx_buf), 0xffffffff); \
-    lseek(tmpfd, datastart, SEEK_SET)
+    db_seek(tmpfd, datastart, SEEK_SET)
 
             tmpdb_read_string_tag(tag_filename);
             tmpdb_read_string_tag(tag_artist);
@@ -2722,12 +2863,12 @@ static bool build_numeric_indices(struct tagcache_header *h, int tmpfd)
             tmpdb_read_string_tag(tag_title);
 
             /* Seek to the end of the string data. */
-            lseek(tmpfd, tfe->data_length, SEEK_CUR);
+            db_seek(tmpfd, tfe->data_length, SEEK_CUR);
         }
 
         /* Backup the master index position. */
-        masterfd_pos = lseek(masterfd, 0, SEEK_CUR);
-        lseek(masterfd, sizeof(struct master_header), SEEK_SET);
+        masterfd_pos = db_seek(masterfd, 0, SEEK_CUR);
+        db_seek(masterfd, sizeof(struct master_header), SEEK_SET);
 
         /* Check if we can resurrect some deleted runtime statistics data. */
         for (i = 0; i < tcmh.tch.entry_count && !USR_CANCEL; i++)
@@ -2804,7 +2945,7 @@ static bool build_numeric_indices(struct tagcache_header *h, int tmpfd)
                 /* Avoid processing this entry again. */
                 idx.flag |= FLAG_RESURRECTED;
 
-                lseek(masterfd, -(off_t)sizeof(struct index_entry), SEEK_CUR);
+                db_seek(masterfd, -(off_t)sizeof(struct index_entry), SEEK_CUR);
                 if (write_index_entries(masterfd, &idx, 1) != sizeof(struct index_entry))
                 {
                     logf("masterfd writeback fail #1");
@@ -2818,12 +2959,12 @@ static bool build_numeric_indices(struct tagcache_header *h, int tmpfd)
 
 
         /* Restore the master index position. */
-        lseek(masterfd, masterfd_pos, SEEK_SET);
+        db_seek(masterfd, masterfd_pos, SEEK_SET);
 
         /* Commit the data to the index. */
         for (i = 0; i < count && !USR_CANCEL; i++)
         {
-            int loc = lseek(masterfd, 0, SEEK_CUR);
+            int loc = db_seek(masterfd, 0, SEEK_CUR);
 
             if (read_index_entries(masterfd, &idx, 1) != sizeof(struct index_entry))
             {
@@ -2853,7 +2994,7 @@ static bool build_numeric_indices(struct tagcache_header *h, int tmpfd)
             }
 
             /* Write back the updated index. */
-            lseek(masterfd, loc, SEEK_SET);
+            db_seek(masterfd, loc, SEEK_SET);
             if (write_index_entries(masterfd, &idx, 1) != sizeof(struct index_entry))
             {
                 logf("write fail");
@@ -2869,6 +3010,17 @@ static bool build_numeric_indices(struct tagcache_header *h, int tmpfd)
     close(masterfd);
 
     return true;
+}
+
+/* Check the index, lookup and minimum string space before clearing lookup.
+ * Divide before multiplying so an oversized count cannot wrap on 32-bit. */
+static bool index_fits(long entries, long slots)
+{
+    size_t per_entry = sizeof(struct tempbuf_searchidx) + TAGFILE_ENTRY_AVG_LENGTH;
+    if (entries <= 0 || slots <= 0 || tempbuf_size < 8 ||
+        (size_t)entries > (tempbuf_size - 8) / per_entry)
+        return false;
+    return (size_t)slots <= (tempbuf_size - 8 - entries * per_entry) / sizeof(*lookup);
 }
 
 /**
@@ -2900,6 +3052,8 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
         commit_entry_count += tcmh.tch.entry_count;
         close(masterfd);
     }
+    else if (Y2_REQUIRE_EXISTING || (CONFIG_PLATFORM & PLATFORM_ANDROID && tc_stat.commit_step > 1))
+        return -2;
     else
         remove_files(); /* Just to be sure we are clean. */
 
@@ -2921,6 +3075,14 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
 
     logf("lookup_buffer_depth=%ld", lookup_buffer_depth);
     logf("commit_entry_count=%ld", commit_entry_count);
+
+    if (!index_fits(commit_entry_count, lookup_buffer_depth))
+    {
+        logf("Buffer way too small!");
+        if (fd >= 0)
+            close(fd);
+        return 0;
+    }
 
     /* Allocate buffer for all index entries from both old and new
      * tag files. */
@@ -2957,12 +3119,6 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
     /* And calculate the remaining data space used mainly for storing
      * tag data (strings). */
     tempbuf_left = tempbuf_size - tempbuf_pos - 8;
-    if (tempbuf_left - TAGFILE_ENTRY_AVG_LENGTH * commit_entry_count < 0)
-    {
-        logf("Buffer way too small!");
-        close(fd);
-        return 0;
-    }
 
     if (fd >= 0)
     {
@@ -2977,7 +3133,7 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
             for (i = 0; i < tch.entry_count && !USR_CANCEL; i++)
             {
                 struct tagfile_entry entry;
-                int loc = lseek(fd, 0, SEEK_CUR);
+                int loc = db_seek(fd, 0, SEEK_CUR);
                 bool ret;
                 switch (read_tagfile_entry_and_tag(fd, &entry, build_idx_buf, build_idx_bufsz))
                 {
@@ -3021,6 +3177,8 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
     }
     else
     {
+        if (Y2_REQUIRE_EXISTING)
+            return -2;
         logf("Create New Index: %d", index_type);
         /**
          * Creating new index file to store the tags. No need to preload
@@ -3057,6 +3215,11 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
 
     if (masterfd < 0)
     {
+        if (Y2_REQUIRE_EXISTING || (CONFIG_PLATFORM & PLATFORM_ANDROID && tc_stat.commit_step > 1))
+        {
+            close(fd);
+            return -2;
+        }
         logf("Creating new DB");
         masterfd = open_db_fd(TAGCACHE_FILE_MASTER, O_WRONLY | O_CREAT | O_TRUNC);
 
@@ -3075,7 +3238,7 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
         tcmh.dirty = true;
         write_master_header(masterfd, &tcmh);
         init = true;
-        masterfd_pos = lseek(masterfd, 0, SEEK_CUR);
+        masterfd_pos = db_seek(masterfd, 0, SEEK_CUR);
     }
     else
     {
@@ -3101,7 +3264,7 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
          * However, if the index is sorted, we need to update all tag
          * pointers in the master file for the current index.
          */
-        masterfd_pos = lseek(masterfd, tcmh.tch.entry_count * sizeof(struct index_entry),
+        masterfd_pos = db_seek(masterfd, tcmh.tch.entry_count * sizeof(struct index_entry),
             SEEK_CUR);
         if (masterfd_pos == filesize(masterfd))
         {
@@ -3116,7 +3279,7 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
      */
     if (TAGCACHE_IS_SORTED(index_type))
     {
-        lseek(tmpfd, sizeof(struct tagcache_header), SEEK_SET);
+        db_seek(tmpfd, sizeof(struct tagcache_header), SEEK_SET);
         /* h is the header of the temporary file containing new tags. */
         logf("inserting new tags...");
         for (i = 0; i < h->entry_count && !USR_CANCEL; i++)
@@ -3139,7 +3302,7 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
                 goto error_exit;
             }
 
-            lseek(tmpfd, entry.tag_offset[index_type], SEEK_CUR);
+            db_seek(tmpfd, entry.tag_offset[index_type], SEEK_CUR);
             if (read(tmpfd, build_idx_buf, entry.tag_length[index_type]) !=
                 entry.tag_length[index_type])
             {
@@ -3166,35 +3329,43 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
                 }
             }
             /* Skip to next. */
-            lseek(tmpfd, entry.data_length - entry.tag_offset[index_type] -
+            db_seek(tmpfd, entry.data_length - entry.tag_offset[index_type] -
                     entry.tag_length[index_type], SEEK_CUR);
             do_timed_yield();
         }
         logf("done");
 
         /* Sort the buffer data and write it to the index file. */
-        lseek(fd, sizeof(struct tagcache_header), SEEK_SET);
+        db_seek(fd, sizeof(struct tagcache_header), SEEK_SET);
         /**
          * We need to truncate the index file now. There can be junk left
          * at the end of file (however, we _should_ always follow the
          * entry_count and don't crash with that).
          */
-        ftruncate(fd, lseek(fd, 0, SEEK_CUR));
+        off_t size = db_seek(fd, 0, SEEK_CUR);
+        if (size < 0 || ftruncate(fd, size) < 0)
+        {
+            error = true;
+            goto error_exit;
+        }
 
         i = tempbuf_sort(fd);
         if (i < 0)
+        {
+            error = true;
             goto error_exit;
+        }
         logf("sorted %d tags", i);
 
         /**
          * Now update all indexes in the master lookup file.
          */
         logf("updating indices...");
-        lseek(masterfd, sizeof(struct master_header), SEEK_SET);
+        db_seek(masterfd, sizeof(struct master_header), SEEK_SET);
         for (i = 0; i < tcmh.tch.entry_count && !USR_CANCEL; i += idxbuf_pos)
         {
             int j;
-            int loc = lseek(masterfd, 0, SEEK_CUR);
+            int loc = db_seek(masterfd, 0, SEEK_CUR);
 
             idxbuf_pos = MIN(tcmh.tch.entry_count - i, IDX_BUF_DEPTH);
 
@@ -3205,7 +3376,7 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
                 error = true;
                 goto error_exit ;
             }
-            lseek(masterfd, loc, SEEK_SET);
+            db_seek(masterfd, loc, SEEK_SET);
 
             for (j = 0; j < idxbuf_pos; j++)
             {
@@ -3248,9 +3419,9 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
      */
     // build_normal_index(h, tmpfd, masterfd, idx);
     logf("updating new indices...");
-    lseek(masterfd, masterfd_pos, SEEK_SET);
-    lseek(tmpfd, sizeof(struct tagcache_header), SEEK_SET);
-    lseek(fd, 0, SEEK_END);
+    db_seek(masterfd, masterfd_pos, SEEK_SET);
+    db_seek(tmpfd, sizeof(struct tagcache_header), SEEK_SET);
+    db_seek(fd, 0, SEEK_END);
     for (i = 0; i < h->entry_count && !USR_CANCEL; i += idxbuf_pos)
     {
         int j;
@@ -3262,7 +3433,7 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
         }
         else
         {
-            int loc = lseek(masterfd, 0, SEEK_CUR);
+            int loc = db_seek(masterfd, 0, SEEK_CUR);
 
             if (read_index_entries(masterfd, idxbuf, idxbuf_pos) !=
                 (ssize_t)sizeof(struct index_entry) * idxbuf_pos)
@@ -3271,7 +3442,7 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
                 error = true;
                 break ;
             }
-            lseek(masterfd, loc, SEEK_SET);
+            db_seek(masterfd, loc, SEEK_SET);
         }
 
         /* Read entry headers. */
@@ -3295,12 +3466,12 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
                 {
                     logf("too long entry!");
                     logf("length=%d", entry.tag_length[index_type]);
-                    logf("pos=0x%02lx", (unsigned long) lseek(tmpfd, 0, SEEK_CUR));
+                    logf("pos=0x%02lx", (unsigned long) db_seek(tmpfd, 0, SEEK_CUR));
                     error = true;
                     break ;
                 }
 
-                lseek(tmpfd, entry.tag_offset[index_type], SEEK_CUR);
+                db_seek(tmpfd, entry.tag_offset[index_type], SEEK_CUR);
                 if (read(tmpfd, build_idx_buf, entry.tag_length[index_type]) !=
                     entry.tag_length[index_type])
                 {
@@ -3312,15 +3483,19 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
                 }
 
                 /* Write to index file. */
-                idxbuf[j].tag_seek[index_type] = lseek(fd, 0, SEEK_CUR);
+                idxbuf[j].tag_seek[index_type] = db_seek(fd, 0, SEEK_CUR);
                 fe.tag_length = entry.tag_length[index_type];
                 fe.idx_id = tcmh.tch.entry_count + i + j;
-                write_tagfile_entry(fd, &fe);
-                write(fd, build_idx_buf, fe.tag_length);
+                if (write_tagfile_entry(fd, &fe) != sizeof(fe) ||
+                    db_write(fd, build_idx_buf, fe.tag_length) != fe.tag_length)
+                {
+                    error = true;
+                    break;
+                }
                 tempbufidx++;
 
                 /* Skip to next. */
-                lseek(tmpfd, entry.data_length - entry.tag_offset[index_type] -
+                db_seek(tmpfd, entry.data_length - entry.tag_offset[index_type] -
                       entry.tag_length[index_type], SEEK_CUR);
             }
             else
@@ -3352,17 +3527,20 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
     /* Finally write the header. */
     tch.magic = TAGCACHE_MAGIC;
     tch.entry_count = tempbufidx;
-    tch.datasize = lseek(fd, 0, SEEK_END) - sizeof(struct tagcache_header);
-    lseek(fd, 0, SEEK_SET);
-    write_tagcache_header(fd, &tch);
+    tch.datasize = db_seek(fd, 0, SEEK_END) - sizeof(struct tagcache_header);
+    if (db_seek(fd, 0, SEEK_SET) != 0 ||
+        write_tagcache_header(fd, &tch) != sizeof(tch))
+        error = true;
 
     if (index_type != tag_filename)
         h->datasize += tch.datasize;
     logf("s:%d/%" PRId32 "/%" PRId32, index_type, tch.datasize, h->datasize);
     error_exit:
 
-    close(fd);
-    close(masterfd);
+    if (close(fd))
+        error = true;
+    if (close(masterfd))
+        error = true;
 
     if (error)
         return -2;
@@ -3370,8 +3548,9 @@ static int build_index(int index_type, struct tagcache_header *h, int tmpfd)
     return 1;
 }
 
-static bool commit(void)
+static bool commit_scan(bool rebuild)
 {
+    const char *pending = rebuild ? TAGCACHE_FILE_REBUILD : TAGCACHE_FILE_TEMP;
     struct tagcache_header tch;
     struct master_header   tcmh;
     int i, len, rc;
@@ -3400,12 +3579,16 @@ static bool commit(void)
     else
 #endif /*!defined(PLUGIN)*/
     {
-        tmpfd = open_db_fd(TAGCACHE_FILE_TEMP, O_RDONLY);
+        tmpfd = open_db_fd(pending, O_RDONLY);
     }
     if (tmpfd < 0)
     {
         logf("nothing to commit");
-        return true;
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID) && !defined(PLUGIN)
+        return false;
+#else
+        return !rebuild;
+#endif
     }
 
 
@@ -3413,11 +3596,11 @@ static bool commit(void)
     len = sizeof(struct tagcache_header);
     rc = read(tmpfd, &tch, len);
 
-    if (tch.magic != TAGCACHE_MAGIC || rc != len)
+    if (rc != len || tch.magic != TAGCACHE_MAGIC || tch.entry_count < 0)
     {
         logf("incorrect tmpheader");
         close(tmpfd);
-        remove_db_file(TAGCACHE_FILE_TEMP);
+        remove_db_file(pending);
         return false;
     }
 
@@ -3482,6 +3665,20 @@ static bool commit(void)
 
     logf("commit %" PRId32 " entries...", tch.entry_count);
 
+    if (rebuild)
+    {
+        /* Nothing scanned so far may modify the old index. A full rebuild
+         * has no existing entries to merge or old tags to look up. */
+        if (tch.entry_count > INT32_MAX - 2 ||
+            !index_fits(tch.entry_count + 1, tch.entry_count + 2))
+        {
+            close(tmpfd);
+            goto commit_error;
+        }
+        remove_db_file(TAGCACHE_FILE_TEMP);
+        remove_files();
+    }
+
     /* Mark DB dirty so it will stay disabled if commit fails. */
     current_tcmh.dirty = true;
     update_master_header();
@@ -3531,7 +3728,11 @@ static bool commit(void)
         if ( (masterfd = open_master_fd(&tcmh, true)) < 0)
             goto commit_error;
 
-        remove_db_file(TAGCACHE_FILE_TEMP);
+        if (remove_db_file(pending) < 0)
+        {
+            close(masterfd);
+            goto commit_error;
+        }
 
         tcmh.tch.entry_count += tch.entry_count;
         tcmh.tch.datasize = sizeof(struct master_header)
@@ -3540,9 +3741,10 @@ static bool commit(void)
         tcmh.dirty = false;
         tcmh.commitid++;
 
-        lseek(masterfd, 0, SEEK_SET);
-        write_master_header(masterfd, &tcmh);
-        close(masterfd);
+        bool saved = db_seek(masterfd, 0, SEEK_SET) == 0 &&
+                     write_master_header(masterfd, &tcmh) == sizeof(tcmh);
+        if (close(masterfd) || !saved)
+            goto commit_error;
 
         logf("tagcache committed");
         tagcache_commit_finalize();
@@ -3586,6 +3788,11 @@ commit_error:
 #endif /* HAVE_DIRCACHE */
 
     return rc;
+}
+
+static bool commit(void)
+{
+    return commit_scan(false);
 }
 
 void tagcache_commit_finalize(void)
@@ -3650,8 +3857,12 @@ static void command_queue_sync_callback(void)
 
     mutex_lock(&command_queue_mutex);
 
-    if ( (masterfd = open_master_fd(&myhdr, true)) < 0)
+    if (read_lock || COMMAND_QUEUE_IS_EMPTY ||
+        (masterfd = open_master_fd(&myhdr, true)) < 0)
+    {
+        mutex_unlock(&command_queue_mutex);
         return;
+    }
 
     while (command_queue_ridx != command_queue_widx)
     {
@@ -3666,7 +3877,10 @@ static void command_queue_sync_callback(void)
 
                 /* Re-open the masterfd. */
                 if ( (masterfd = open_master_fd(&myhdr, true)) < 0)
+                {
+                    mutex_unlock(&command_queue_mutex);
                     return;
+                }
 
                 break;
             }
@@ -3740,8 +3954,8 @@ long tagcache_increase_serial(void)
     if (!tc_stat.ready)
         return -2;
 
-    while (read_lock)
-        sleep(1);
+    if (read_lock)
+        return -2;
 
     old = current_tcmh.serial++;
     queue_command(CMD_UPDATE_MASTER_HEADER, 0, 0, 0);
@@ -3784,7 +3998,7 @@ static bool write_tag(int fd, const char *tagstr, const char *datastr)
     str_setlen(buf, bufsz - 1);
     strmemccpy(&buf[i], "\" ", (bufsz - i - 1));
 
-    write(fd, buf, i + 2);
+    db_write(fd, buf, i + 2);
 
     return true;
 }
@@ -3948,8 +4162,8 @@ bool tagcache_import_changelog(void)
     if (!tc_stat.ready)
         return false;
 
-    while (read_lock)
-        sleep(1);
+    if (read_lock)
+        return false;
 
     clfd = open_db_fd(TAGCACHE_FILE_CHANGELOG, O_RDONLY);
     if (clfd < 0)
@@ -4025,11 +4239,11 @@ bool tagcache_create_changelog(struct tagcache_search *tcs)
     }
     else
     {
-        lseek(tcs->masterfd, 0, SEEK_SET);
+        db_seek(tcs->masterfd, 0, SEEK_SET);
         read_master_header(tcs->masterfd, &myhdr);
     }
 
-    write(clfd, "## Changelog version 1\n", 23);
+    db_write(clfd, "## Changelog version 1\n", 23);
 
     for (i = 0; i < myhdr.tch.entry_count; i++)
     {
@@ -4064,7 +4278,7 @@ bool tagcache_create_changelog(struct tagcache_search *tcs)
             write_tag(clfd, tagcache_tag_to_str(j), buf);
         }
 
-        write(clfd, "\n", 1);
+        db_write(clfd, "\n", 1);
         do_timed_yield();
     }
 
@@ -4095,7 +4309,7 @@ static bool delete_entry(long idx_id)
     if ( (masterfd = open_master_fd(&myhdr, true) ) < 0)
         return false;
 
-    lseek(masterfd, idx_id * sizeof(struct index_entry), SEEK_CUR);
+    db_seek(masterfd, idx_id * sizeof(struct index_entry), SEEK_CUR);
     if (read_index_entries(masterfd, &myidx, 1) != sizeof(struct index_entry))
     {
         logf("delete_entry(): read error");
@@ -4109,7 +4323,7 @@ static bool delete_entry(long idx_id)
     }
 
     myidx.flag |= FLAG_DELETED;
-    lseek(masterfd, -(off_t)sizeof(struct index_entry), SEEK_CUR);
+    db_seek(masterfd, -(off_t)sizeof(struct index_entry), SEEK_CUR);
     if (write_index_entries(masterfd, &myidx, 1) != sizeof(struct index_entry))
     {
         logf("delete_entry(): write_error #1");
@@ -4120,7 +4334,7 @@ static bool delete_entry(long idx_id)
     for (tag = 0; tag < TAG_COUNT; tag++)
         in_use[tag] = 0;
 
-    lseek(masterfd, sizeof(struct master_header), SEEK_SET);
+    db_seek(masterfd, sizeof(struct master_header), SEEK_SET);
     for (i = 0; i < myhdr.tch.entry_count; i++)
     {
         struct index_entry *idxp;
@@ -4188,7 +4402,7 @@ static bool delete_entry(long idx_id)
                 goto cleanup;
 
             /* Skip the header block */
-            lseek(fd, myidx.tag_seek[tag], SEEK_SET);
+            db_seek(fd, myidx.tag_seek[tag], SEEK_SET);
 
             switch (read_tagfile_entry_and_tag(fd, &tfe,
                                                build_idx_buf, build_idx_bufsz))
@@ -4242,17 +4456,17 @@ static bool delete_entry(long idx_id)
         }
 
         /* Skip the header block */
-        lseek(fd, oldseek + sizeof(struct tagfile_entry), SEEK_SET);
+        db_seek(fd, oldseek + sizeof(struct tagfile_entry), SEEK_SET);
 
         /* Debug, print 10 first characters of the tag
         read(fd, buf, 10);
         buf[10]='\0';
         logf("TAG:%s", buf);
-        lseek(fd, -10, SEEK_CUR);
+        db_seek(fd, -10, SEEK_CUR);
         */
 
         /* Write first data byte in tag as \0 */
-        write(fd, "", 1);
+        db_write(fd, "", 1);
 
         /* Now tag data has been removed */
         close(fd);
@@ -4260,7 +4474,7 @@ static bool delete_entry(long idx_id)
     }
 
     /* Write index entry back into master index. */
-    lseek(masterfd, sizeof(struct master_header) +
+    db_seek(masterfd, sizeof(struct master_header) +
           (idx_id * sizeof(struct index_entry)), SEEK_SET);
     if (write_index_entries(masterfd, &myidx, 1) != sizeof(struct index_entry))
     {
@@ -4288,6 +4502,13 @@ static bool delete_entry(long idx_id)
 static bool check_event_queue(void)
 {
 #ifndef __PCTOOL__
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    static const long stop[][2] = {
+        {Q_STOP_SCAN, Q_STOP_SCAN}, {SYS_POWEROFF, SYS_POWEROFF},
+        {SYS_REBOOT, SYS_REBOOT}, {SYS_USB_CONNECTED, SYS_USB_CONNECTED}
+    };
+    return queue_peek_ex(&tagcache_queue, NULL, ARRAYLEN(stop) - 1, stop);
+#else
     struct queue_event ev;
 
     if(!queue_peek(&tagcache_queue, &ev))
@@ -4301,6 +4522,7 @@ static bool check_event_queue(void)
         case SYS_USB_CONNECTED:
             return true;
     }
+#endif
 #endif /* __PCTOOL__ */
 
     return false;
@@ -4448,11 +4670,11 @@ static bool tagcache_dumpsave(void)
     shdr.hdr = tcramcache.hdr;
     memcpy(&shdr.mh, &current_tcmh, sizeof current_tcmh);
     memcpy(&shdr.tc_stat, &tc_stat, sizeof tc_stat);
-    write(fd, &shdr, sizeof shdr);
+    db_write(fd, &shdr, sizeof shdr);
 
     /* And dump the data too */
     tcrc_buffer_lock();
-    write(fd, tcramcache.hdr, tc_stat.ramcache_allocated);
+    db_write(fd, tcramcache.hdr, tc_stat.ramcache_allocated);
     tcrc_buffer_unlock();
     close(fd);
 
@@ -4564,7 +4786,7 @@ static bool load_tagcache(void)
             }
 
             struct tagfile_entry *fe = (struct tagfile_entry *)p;
-            off_t pos = lseek(fd, 0, SEEK_CUR);
+            off_t pos = db_seek(fd, 0, SEEK_CUR);
 
             /* Load the header for the tag itself */
             if (read_tagfile_entry(fd, fe) != sizeof(struct tagfile_entry))
@@ -4625,7 +4847,7 @@ static bool load_tagcache(void)
                     IFN_DIRCACHE( || !global_settings.tagcache_autoupdate ))
                 {
                     /* seek over tag data instead of reading */
-                    if (lseek(fd, fe->tag_length, SEEK_CUR) < 0)
+                    if (db_seek(fd, fe->tag_length, SEEK_CUR) < 0)
                     {
                         logf("read error #11.5");
                         goto failure;
@@ -4660,7 +4882,7 @@ static bool load_tagcache(void)
                 logf("read error #13");
                 logf("rc=0x%04x", (unsigned int)rc); // 0x431
                 logf("len=0x%04" PRIx32, fe->tag_length); // 0x4000
-                logf("pos=0x%04lx", (unsigned long) lseek(fd, 0, SEEK_CUR)); // 0x433
+                logf("pos=0x%04lx", (unsigned long) db_seek(fd, 0, SEEK_CUR)); // 0x433
                 logf("tag=0x%02x", tag); // 0x00
                 goto failure;
             }
@@ -4689,6 +4911,7 @@ failure:
 }
 #endif /* HAVE_TC_RAMCACHE */
 
+#if !(CONFIG_PLATFORM & PLATFORM_ANDROID) || defined(HAVE_TC_RAMCACHE)
 static bool check_file_refs(bool auto_update)
 {
     int fd;
@@ -4798,9 +5021,16 @@ wend_finished:
     return ret;
 }
 
+#endif
+
 static bool check_deleted_files(void)
 {
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    /* A missing path alone is insufficient evidence of deletion on Y2. */
+    return false;
+#else
     return check_file_refs(true);
+#endif
 }
 
 /* Note that this function must not be inlined, otherwise the whole point
@@ -4813,11 +5043,11 @@ static void NO_INLINE check_ignore(const char *dirname,
     const int bufsz = sizeof(newpath);
 
     /* check for a database.ignore file */
-    snprintf(newpath, bufsz, "%s/database.ignore", dirname);
-    *ignore = file_exists(newpath);
+    int len = snprintf(newpath, bufsz, "%s/database.ignore", dirname);
+    *ignore = len >= 0 && len < bufsz && file_exists(newpath);
     /* check for a database.unignore file */
-    snprintf(newpath, bufsz, "%s/database.unignore", dirname);
-    *unignore = file_exists(newpath);
+    len = snprintf(newpath, bufsz, "%s/database.unignore", dirname);
+    *unignore = len >= 0 && len < bufsz && file_exists(newpath);
 }
 
 /* max roots on native. on application more can be added via malloc() */
@@ -4838,7 +5068,8 @@ static bool search_root_exists(const char *path)
         size_t root_len = strlen(this->path);
         /* check if the link target is inside of an existing search root
          * don't add if target is inside, we'll scan it later */
-        if (!strncmp(this->path, path, root_len))
+        if (root_len && !strncmp(this->path, path, root_len) &&
+            (this->path[root_len - 1] == '/' || !path[root_len] || path[root_len] == '/'))
             return true;
     }
     return false;
@@ -4912,137 +5143,201 @@ static bool add_search_root(const char *name)
     return false;
 }
 
-static int free_search_root_single(struct search_roots_ll * start)
+static void free_search_roots(struct search_roots_ll *root)
 {
-    if (start < &roots_ll[0] && start >= &roots_ll[MAX_STATIC_ROOTS])
-    {
-        free(start->next);
-        return sizeof(struct search_roots_ll);
-    }
-    return 0;
-}
+    /* Configured roots form a contiguous prefix. Symlink targets appended
+     * by add_search_root are separately allocated and must each be freed. */
+    while (root != &roots_ll[MAX_STATIC_ROOTS-1] && root->next == root + 1)
+        root++;
 
-static int free_search_roots(struct search_roots_ll * start)
-{
-    int ret = 0;
-    if (start->next)
+    struct search_roots_ll *extra = root->next;
+    while (extra)
     {
-        ret += free_search_root_single(start->next);
+        struct search_roots_ll *next = extra->next;
+        free(extra);
+        extra = next;
     }
-    return ret;
+    memset(roots_ll, 0, sizeof(roots_ll));
 }
 #else /* native, simulator */
 #define add_search_root(a) do {} while(0)
 #define free_search_roots(a) do {} while(0)
 #endif
 
-static bool check_dir(const char *dirname, int add_files)
+struct scan_frame
 {
-    int success = false;
+    DIR *dir;
+    uint16_t length;
+    bool add_files;
+};
 
-    DIR *dir = opendir(dirname);
-    if (!dir)
+static bool open_scan_dir(struct scan_frame *frame, const char *dirname,
+                          bool add_files)
+{
+    frame->dir = opendir(dirname);
+    if (!frame->dir)
     {
         logf("tagcache: opendir(%s) failed", dirname);
         return false;
     }
 
-    /* check for a database.ignore and database.unignore */
     int ignore, unignore;
     check_ignore(dirname, &ignore, &unignore);
+    frame->add_files = ignore != unignore ? unignore : add_files;
+    frame->length = strlen(dirname);
+    return true;
+}
 
-    /* don't do anything if both ignore and unignore are there */
-    if (ignore != unignore)
-        add_files = unignore;
+static void NO_INLINE copy_scan_playlist(const char *name, size_t parent_len)
+{
+    const char *dot = strrchr(name, '.');
+    if (!dot || (strcasecmp(dot, ".m3u") && strcasecmp(dot, ".m3u8")))
+        return;
 
-    char playlist_dir[MAX_PATH];
-    const char *pl_dir = PLAYLIST_CATALOG_DEFAULT_DIR;
-    if (global_settings.playlist_catalog_dir[0] != '\0')
-        pl_dir = (const char*)global_settings.playlist_catalog_dir;
+    const char *dir = PLAYLIST_CATALOG_DEFAULT_DIR;
+    if (global_settings.playlist_catalog_dir[0])
+        dir = (const char *)global_settings.playlist_catalog_dir;
 #ifdef APPLICATION
-    handle_special_dirs(pl_dir, 0, playlist_dir, sizeof(playlist_dir));
-#else
-    strlcpy(playlist_dir, pl_dir, sizeof(playlist_dir));
+    char resolved[MAX_PATH];
+    dir = handle_special_dirs(dir, 0, resolved, sizeof(resolved));
 #endif
-    pl_dir = playlist_dir;
+    if (!dir || !dir[0])
+        return;
+    if (strlen(dir) == parent_len && !strncmp(curpath, dir, parent_len))
+        return;
 
-    /* Recursively scan the dir. */
+    char dst[MAX_PATH];
+    if (path_append(dst, dir, name, sizeof(dst)) < sizeof(dst) && !file_exists(dst))
+        copy_playlist_with_absolute_paths(curpath, dst);
+}
+
+static bool check_dir(const char *dirname, int add_files)
+{
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    /* dir_get_info() on hosted targets assembles paths in MAX_PATH bytes.
+     * After the root, each directory needs at least a slash and a byte
+     * (the initial slash can already be present). One scanner owns curpath
+     * and this stack. Keep live directory streams to avoid rereading wide
+     * directories or depending on seek cookies during a media change. */
+    static struct scan_frame frames[MAX_PATH / 2 + 1];
+    struct scan_frame *frame = frames;
+    const size_t capacity = MAX_PATH;
+#else
+    struct scan_frame local;
+    struct scan_frame *frame = &local;
+    const size_t capacity = sizeof(curpath);
+#endif
+    if (!dirname[0] || strlen(dirname) >= capacity ||
+        !open_scan_dir(frame, dirname, add_files))
+        return false;
+
     while (!check_event_queue())
     {
-        struct dirent *entry = readdir(dir);
-        if (entry == NULL)
+        do_timed_yield();
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+        errno = 0;
+#endif
+        struct dirent *entry = readdir(frame->dir);
+        if (!entry)
         {
-            success = true;
-            break;
-        }
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+            if (errno)
+                break;
 
+            int rc = closedir(frame->dir);
+            if (frame == frames)
+                return rc == 0;
+            frame--;
+            str_setlen(curpath, frame->length);
+            if (rc < 0)
+                break;
+            continue;
+#else
+            closedir(frame->dir);
+            return true;
+#endif
+        }
         if (is_dotdir_name(entry->d_name))
             continue;
 
-        struct dirinfo info = dir_get_info(dir, entry);
-        size_t len = strlen(curpath);
-        path_append(&curpath[len-1], PA_SEP_HARD, entry->d_name,
-                    sizeof (curpath) - len);
+        size_t len = frame->length;
+        size_t space = capacity - len + 1;
+        if (path_append(&curpath[len-1], PA_SEP_HARD, entry->d_name, space) >= space)
+        {
+            logf("tagcache: path too long");
+            break;
+        }
 
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+        errno = 0;
+#endif
+        struct dirinfo info = dir_get_info(frame->dir, entry);
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+        /* A failed stat returns zeroed metadata, not an explicit error. */
+        if (errno && !info.attribute && !info.mtime)
+            break;
+#endif
         processed_dir_count++;
         if (info.attribute & ATTR_DIRECTORY)
         {
 #ifndef SIMULATOR
-            /* don't follow symlinks to dirs, but try to add it as a search root
-             * this makes able to avoid looping in recursive symlinks */
             if (info.attribute & ATTR_LINK)
                 add_search_root(curpath);
             else
-#endif /* SIMULATOR */
-                check_dir(curpath, add_files);
+#endif
+            {
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+                if (frame + 1 == frames + ARRAYLEN(frames) ||
+                    !open_scan_dir(frame + 1, curpath, frame->add_files))
+                    break;
+                frame++;
+                continue;
+#else
+                if (!check_dir(curpath, frame->add_files))
+                    break;
+#endif
+            }
         }
         else
         {
-            /* Only check for playlists if the setting is enabled */
-            if (global_settings.playlist_copy_on_scan && strcmp(dirname, playlist_dir) != 0)
-            {
-                /* Check for .m3u or .m3u8 extension */
-                const char *dot = strrchr(entry->d_name, '.');
-                if (dot && (strcasecmp(dot, ".m3u") == 0 || strcasecmp(dot, ".m3u8") == 0))
-                {
-                    char src_path[MAX_PATH];
-                    char dst_path[MAX_PATH];
-                    /* Build full source path */
-                    strlcpy(src_path, curpath, sizeof(src_path));
-                    /* Build destination path: playlist_dir + '/' + filename */
-                    strlcpy(dst_path, playlist_dir, sizeof(dst_path));
-                    size_t dst_len = strlen(dst_path);
-                    if (dst_len > 0 && dst_path[dst_len-1] != '/')
-                        strlcat(dst_path, "/", sizeof(dst_path));
-                    strlcat(dst_path, entry->d_name, sizeof(dst_path));
-                    /* Only copy playlist if not already present */
-                    if (!file_exists(dst_path))
-                    {
-                        copy_playlist_with_absolute_paths(src_path, dst_path);
-                    }
-                }
-            }
-            if (add_files)
+            if (global_settings.playlist_copy_on_scan)
+                copy_scan_playlist(entry->d_name, len);
+
+            if (frame->add_files)
             {
                 tc_stat.curentry = curpath;
-
-                /* Add a new entry to the temporary db file. */
                 add_tagcache(curpath, info.mtime);
-
-                /* Wait until current path for debug screen is read and unset. */
-                while (tc_stat.syncscreen && tc_stat.curentry != NULL)
+#ifndef __PCTOOL__
+                long deadline = current_tick + 2 * HZ;
+#endif
+                while (!scan_write_failed && tc_stat.syncscreen &&
+                       tc_stat.curentry != NULL && !check_event_queue())
+                {
+#ifndef __PCTOOL__
+                    if (TIME_AFTER(current_tick, deadline))
+                        break;
+#endif
                     yield();
-
+                }
                 tc_stat.curentry = NULL;
+                if (scan_write_failed)
+                    break;
             }
         }
-
         str_setlen(curpath, len);
     }
 
-    closedir(dir);
-
-    return success;
+    /* Cancellation, path overflow and I/O errors all unwind every stream. */
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    while (frame != frames)
+    {
+        closedir(frame->dir);
+        frame--;
+    }
+#endif
+    closedir(frame->dir);
+    str_setlen(curpath, frame->length);
+    return false;
 }
 
 void tagcache_screensync_event(void)
@@ -5055,11 +5350,13 @@ void tagcache_screensync_enable(bool state)
     tc_stat.syncscreen = state;
 }
 
-#ifndef __PCTOOL__
-/* this is called by the database tool to not pull in global_settings */
-static
+/* A rebuild must read every track, but keep the previous index in place
+ * until the scan has completed and a commit buffer is available. */
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+#include "y2_generation.h"
 #endif
-void do_tagcache_build(const char *path[])
+
+static bool scan_tagcache(const char *path[], bool rebuild)
 {
     struct tagcache_header header;
     bool ret;
@@ -5074,32 +5371,44 @@ void do_tagcache_build(const char *path[])
 #endif
 
     logf("updating tagcache");
+    if (!path[0] || !path[0][0])
+        return false;
 
-    cachefd = open_db_fd(TAGCACHE_FILE_TEMP, O_RDONLY);
-    if (cachefd >= 0)
+    const char *pending = rebuild ? TAGCACHE_FILE_REBUILD : TAGCACHE_FILE_TEMP;
+    if (!rebuild)
     {
-        logf("skipping, cache already waiting for commit");
-        close(cachefd);
-        return ;
+        cachefd = open_db_fd(pending, O_RDONLY);
+        if (cachefd >= 0)
+        {
+            logf("skipping, cache already waiting for commit");
+            close(cachefd);
+            return false;
+        }
     }
 
-    cachefd = open_db_fd(TAGCACHE_FILE_TEMP, O_RDWR | O_CREAT | O_TRUNC);
+    cachefd = open_db_fd(pending, O_RDWR | O_CREAT | O_TRUNC);
     if (cachefd < 0)
     {
-        logf("master file open failed: %s", TAGCACHE_FILE_TEMP);
-        return ;
+        logf("master file open failed: %s", pending);
+        return false;
     }
 
-    filenametag_fd = open_tag_fd(&header, tag_filename, false);
+    scan_write_failed = false;
+    filenametag_fd = rebuild ? -1 : open_tag_fd(&header, tag_filename, false);
+    if (Y2_REQUIRE_EXISTING && filenametag_fd < 0)
+    {
+        close(cachefd);
+        cachefd = -1;
+        return false;
+    }
 
     cpu_boost(true);
 
     logf("Scanning files...");
     /* Scan for new files. */
     memset(&header, 0, sizeof(struct tagcache_header));
-    write(cachefd, &header, sizeof(struct tagcache_header));
-
-    ret = true;
+    ret = db_write(cachefd, &header, sizeof(header)) == sizeof(header);
+    memset(roots_ll, 0, sizeof(roots_ll));
 
     roots_ll[0].path = path[0];
     roots_ll[0].next = NULL;
@@ -5163,21 +5472,30 @@ void do_tagcache_build(const char *path[])
 
     struct search_roots_ll * this;
     /* check_dir might add new roots */
-    for(this = &roots_ll[0]; this; this = this->next)
+    for(this = &roots_ll[0]; ret && this; this = this->next)
     {
         logf("Search root %s", this->path);
         strmemccpy(curpath, this->path, sizeof(curpath));
-        ret = ret && check_dir(this->path, true);
+        ret = check_dir(this->path, true);
     }
     free_search_roots(&roots_ll[0]);
 
-    /* Write the header. */
-    header.magic = TAGCACHE_MAGIC;
-    header.datasize = data_size;
-    header.entry_count = total_entry_count;
-    lseek(cachefd, 0, SEEK_SET);
-    write(cachefd, &header, sizeof(struct tagcache_header));
-    close(cachefd);
+    /* Keep the initial header invalid on abort. Startup may otherwise
+     * mistake a partial traversal for a completed, deferred update. */
+    if (check_event_queue() || (rebuild && tc_stat.ready && !total_entry_count))
+        ret = false;
+
+    if (ret)
+    {
+        header.magic = TAGCACHE_MAGIC;
+        header.datasize = data_size;
+        header.entry_count = total_entry_count;
+        ret = db_seek(cachefd, 0, SEEK_SET) == 0 &&
+              db_write(cachefd, &header, sizeof(header)) == sizeof(header);
+    }
+    if (close(cachefd) < 0)
+        ret = false;
+    cachefd = -1;
 
     if (filenametag_fd >= 0)
     {
@@ -5188,19 +5506,23 @@ void do_tagcache_build(const char *path[])
     if (!ret)
     {
         logf("Aborted.");
+        remove_db_file(pending);
         cpu_boost(false);
-        return ;
+        return false;
     }
 
-    /* Commit changes to the database. */
-#ifdef __PCTOOL__
+    /* Android has neither dircache nor RAM tagcache to lend scratch space. */
+#if defined(__PCTOOL__) || (CONFIG_PLATFORM & PLATFORM_ANDROID)
     allocate_tempbuf();
 #endif
-    if (commit())
-    {
-        logf("tagcache built!");
-    }
-#ifdef __PCTOOL__
+    bool cancelled = check_event_queue();
+    ret = !cancelled && commit_scan(rebuild);
+    /* Rebuilds cannot be retried by the incremental startup path. */
+    if (cancelled || (rebuild && !ret))
+        remove_db_file(pending);
+    if (rebuild)
+        tc_stat.commit_delayed = false;
+#if defined(__PCTOOL__) || (CONFIG_PLATFORM & PLATFORM_ANDROID)
     free_tempbuf();
 #endif
 
@@ -5214,19 +5536,206 @@ void do_tagcache_build(const char *path[])
 #endif
 
     cpu_boost(false);
+    return ret;
 }
 
-#ifndef __PCTOOL__
-void tagcache_build(void)
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+/* All index mutations, including replacement and startup replay, operate
+ * on a disposable generation. Never reuse a slot after an uncertain switch. */
+static bool y2_transaction(const char **paths, bool rebuild)
 {
-    char *vect[MAX_STATIC_ROOTS + 1]; /* +1 to ensure NULL sentinel */
+    int slot = y2_slot == 1 ? 2 : 1;
+    char dir[sizeof(tc_stat.db_path)], path[MAX_PATH];
+    if (y2_blocked || !y2_path(dir, sizeof(dir), slot) ||
+        y2_read_slot() != y2_slot || check_event_queue())
+        return false;
+    int fd = open_pathfmt(path, sizeof(path), O_RDONLY, "%s/%s",
+                          y2_root, TAGCACHE_FILE_NOCOMMIT);
+    if (fd >= 0)
+    {
+        close(fd);
+        return false;
+    }
+    if (errno != ENOENT)
+        return false;
+    fd = open_db_fd(TAGCACHE_FILE_TEMP, O_RDONLY);
+    bool pending = fd >= 0;
+    if (pending)
+        close(fd);
+    else if (errno != ENOENT)
+        return false;
+    if (pending != (paths == NULL) && !rebuild)
+        return false;
+
+    if (write_lock)
+        return false;
+#ifndef __PCTOOL__
+    run_command_queue(true);
+    mutex_lock(&command_queue_mutex);
+    if (!COMMAND_QUEUE_IS_EMPTY || write_lock)
+    {
+        mutex_unlock(&command_queue_mutex);
+        return false;
+    }
+    read_lock++;
+    mutex_unlock(&command_queue_mutex);
+#else
+    read_lock++;
+#endif
+    bool ok = false;
+#ifdef Y2_PRIVATE_EVENTS
+    __android_log_write(ANDROID_LOG_DEBUG, "Rockbox", "Y2 database staging");
+#endif
+    bool had = tc_stat.ready;
+    int master = open_db_fd(TAGCACHE_FILE_MASTER, O_RDONLY);
+    bool copy = master >= 0;
+    if (copy)
+        close(master);
+    else if (errno != ENOENT || y2_slot || had)
+        goto done;
+    if (copy && !rebuild && !y2_validate(false))
+        goto done;
+    y2_io_failed = false;
+    y2_existing = copy && !rebuild;
+    strlcpy(y2_previous, copy && rebuild ? tc_stat.db_path : "", sizeof(y2_previous));
+    if (!y2_stage(dir, copy && !rebuild, pending && !rebuild))
+        goto done;
+    strlcpy(tc_stat.db_path, dir, sizeof(tc_stat.db_path));
+    tc_stat.commit_delayed = false;
+    ok = paths ? scan_tagcache(paths, rebuild) : commit();
+    if (ok && !y2_io_failed && !tc_stat.commit_delayed && !check_event_queue())
+        ok = y2_publish(slot);
+    else
+        ok = false;
+done:
+#ifdef Y2_PRIVATE_EVENTS
+    if (y2_blocked)
+        __android_log_write(ANDROID_LOG_DEBUG, "Rockbox", "Y2 database sync uncertain");
+    else if (ok)
+        __android_log_write(ANDROID_LOG_DEBUG, "Rockbox", "Y2 database published");
+    else
+        __android_log_write(ANDROID_LOG_DEBUG, "Rockbox", "Y2 database rejected");
+#endif
+    if (!ok)
+    {
+        y2_path(tc_stat.db_path, sizeof(tc_stat.db_path), y2_slot);
+        tc_stat.ready = check_all_headers();
+    }
+#ifndef __PCTOOL__
+    mutex_lock(&command_queue_mutex);
+#endif
+    read_lock--;
+#ifndef __PCTOOL__
+    mutex_unlock(&command_queue_mutex);
+#endif
+    return ok;
+}
+#endif
+
+#ifdef __PCTOOL__
+void do_tagcache_build(const char *path[])
+{
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    y2_transaction(path, false);
+#else
+    scan_tagcache(path, false);
+#endif
+}
+#else
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+/* Resolve aliases before scanning. Old Android realpath requires a full
+ * PATH_MAX buffer, too large for the tagcache thread's recursive stack. */
+static bool prepare_android_roots(char **vect, int count, bool *missing)
+{
+    static char resolved[PATH_MAX];
+    static char paths[MAX_STATIC_ROOTS][MAX_PATH];
+    int used = 0;
+    for (int i = 0; i < count; i++)
+    {
+        const char *name = vect[i];
+        if (!realpath(name, resolved))
+        {
+            /* These are the optional locations seeded by RockboxService.
+             * A missing user-selected directory or a real I/O error is fatal. */
+            if (errno != ENOENT ||
+                (strcmp(name, "/storage/sdcard1/Music") &&
+                 strcmp(name, "/storage/sdcard0/Music") &&
+                 strcmp(name, "/sdcard/Music") && strcmp(name, "/sdcard")))
+                return false;
+
+            *missing = true;
+            continue;
+        }
+
+        if (strlcpy(paths[used], resolved, MAX_PATH) >= MAX_PATH)
+            return false;
+        used++;
+    }
+
+    /* A parent listed after its child must cover the child too. */
+    int roots = 0;
+    for (int i = 0; i < used; i++)
+    {
+        bool covered = false;
+        for (int j = 0; j < used; j++)
+        {
+            size_t n = strlen(paths[j]);
+            if (i != j && !strncmp(paths[i], paths[j], n) &&
+                ((!paths[i][n] && j < i) || paths[i][n] == '/' ||
+                 (n == 1 && paths[j][0] == '/' && paths[i][n])))
+            {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered)
+            vect[roots++] = paths[i];
+    }
+    vect[roots] = NULL;
+    return roots != 0;
+}
+#endif
+
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+static volatile bool y2_scan_error;
+
+bool tagcache_scan_failed(void)
+{
+    return y2_scan_error || y2_blocked;
+}
+#endif
+
+static bool tagcache_build(bool rebuild)
+{
+    char *vect[MAX_STATIC_ROOTS + 1];
     char str[sizeof(global_settings.tagcache_scan_paths)];
     strmemccpy(str, global_settings.tagcache_scan_paths, sizeof(str));
 
-    int res = split_string(str, ':', vect, MAX_STATIC_ROOTS);
+    int res = split_string(str, ':', vect, MAX_STATIC_ROOTS + 1);
+    if (res > MAX_STATIC_ROOTS)
+        return false; /* Never rebuild only a prefix of the selected roots. */
     vect[res] = NULL;
 
-    do_tagcache_build((const char**)vect);
+    bool missing = false;
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    if (!prepare_android_roots(vect, res, &missing))
+        return false;
+#else
+    if (rebuild)
+    {
+        remove_db_file(TAGCACHE_FILE_TEMP);
+        remove_files();
+        rebuild = false;
+    }
+#endif
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    /* Keep existing entries if any configured volume is currently absent. */
+    return y2_transaction((const char **)vect, rebuild && !(missing && tc_stat.ready));
+#else
+    /* Reverse scanning would purge tracks on temporarily absent storage. */
+    return scan_tagcache((const char**)vect, rebuild) && !missing &&
+           !tc_stat.commit_delayed;
+#endif
 }
 #endif /* __PCTOOL__ */
 
@@ -5284,6 +5793,16 @@ static void tagcache_thread(void)
     cpu_boost(true);
     /* If the previous cache build/update was interrupted, commit
      * the changes first in foreground. */
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    y2_blocked = !y2_select() || (y2_slot && !y2_validate(false));
+    if (y2_blocked)
+    {
+        tc_stat.ready = false;
+        tc_stat.readyvalid = tc_stat.initialized = true;
+        cpu_boost(false);
+        goto event_loop;
+    }
+#endif
     if (db_file_exists(TAGCACHE_FILE_TEMP))
     {
 #if !(defined(__APPLE__) && (CONFIG_PLATFORM & PLATFORM_SDL))
@@ -5295,7 +5814,11 @@ static void tagcache_thread(void)
 #endif
         {
             allocate_tempbuf();
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+            y2_transaction(NULL, false);
+#else
             commit();
+#endif
             free_tempbuf();
         }
     }
@@ -5326,6 +5849,9 @@ static void tagcache_thread(void)
         tagcache_commit_finalize();
     }
 
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+event_loop:
+#endif
     while (1)
     {
         run_command_queue(false);
@@ -5339,13 +5865,20 @@ static void tagcache_thread(void)
                 break;
 
             case Q_REBUILD:
-                remove_files();
-                remove_db_file(TAGCACHE_FILE_TEMP);
-                tagcache_build();
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+                y2_scan_error = !tagcache_build(true);
+#else
+                tagcache_build(true);
+#endif
                 break;
 
             case Q_UPDATE:
-                tagcache_build();
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+                y2_scan_error = !tagcache_build(false);
+                break;
+#endif
+                if (!tagcache_build(false))
+                    break;
 #ifdef HAVE_TC_RAMCACHE
                 load_ramcache();
 #endif
@@ -5366,13 +5899,17 @@ static void tagcache_thread(void)
                     if (global_settings.tagcache_ram == TAGCACHE_RAM_ON)
                         check_file_refs(global_settings.tagcache_autoupdate);
                     if (tc_stat.ramcache && global_settings.tagcache_autoupdate)
-                        tagcache_build();
+                        tagcache_build(false);
                 }
                 else
 #endif /* HAVE_RC_RAMCACHE */
                 if (global_settings.tagcache_autoupdate)
                 {
-                    tagcache_build();
+                    if (!tagcache_build(false))
+                    {
+                        check_done = true;
+                        break;
+                    }
 
                     /* This will be very slow unless dircache is enabled
                        or target is flash based, but do it anyway for
@@ -5485,6 +6022,9 @@ bool tagcache_update(void)
 
 bool tagcache_rebuild(void)
 {
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    y2_scan_error = false;
+#endif
     queue_post(&tagcache_queue, Q_REBUILD, 0);
     return false;
 }
@@ -5517,8 +6057,16 @@ void tagcache_init(void)
     /* use default DB path */
     strcpy(tc_stat.db_path, ROCKBOX_DIR);
     tc_stat.initialized = true;
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    y2_blocked = !y2_select() || (y2_slot && !y2_validate(false));
+    if (y2_blocked)
+        return;
+    allocate_tempbuf();
+    y2_transaction(NULL, false);
+#else
     allocate_tempbuf();
     commit();
+#endif
     free_tempbuf();
     tc_stat.ready = check_all_headers();
 #endif
@@ -5527,8 +6075,10 @@ void tagcache_init(void)
 #ifdef __PCTOOL__
 void tagcache_reverse_scan(void)
 {
+#if !(CONFIG_PLATFORM & PLATFORM_ANDROID)
     logf("Checking for deleted files");
     check_deleted_files();
+#endif
 }
 #endif
 
@@ -5542,7 +6092,7 @@ bool tagcache_is_fully_initialized(void)
 }
 bool tagcache_is_usable(void)
 {
-    return tc_stat.initialized && tc_stat.ready;
+    return tc_stat.initialized && tc_stat.ready && !read_lock;
 }
 #ifdef HAVE_TC_RAMCACHE
 bool tagcache_is_in_ram(void)

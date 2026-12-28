@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -56,7 +57,14 @@ struct cuesheet_file {
     int size;
     off_t pos;
     enum character_encoding encoding;
+    unsigned long duration_ms; /* Bounds for binary chapter offsets */
 };
+
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+bool cue_decode_title(char *dst, size_t capacity, const unsigned char *src,
+                      size_t length);
+bool parse_qt_chapters(int fd, const struct cuesheet_file *file, struct cuesheet *cue);
+#endif
 
 /* looks if there is a cuesheet file with a name matching path of "track_id3" */
 bool look_for_cuesheet_file(struct mp3entry *track_id3, struct cuesheet_file *cue_file);

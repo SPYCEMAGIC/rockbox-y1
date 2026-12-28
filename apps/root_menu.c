@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -185,6 +186,13 @@ static int browser(void* param)
                     if (action_userabort(HZ/2))
                         break;
 
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+                    if (tagcache_scan_failed())
+                    {
+                        splash(HZ*2, ID2P(LANG_FAILED));
+                        break;
+                    }
+#endif
                     /* Maybe just needs to reboot due to delayed commit */
                     if (stat->commit_delayed)
                     {
@@ -589,6 +597,7 @@ void root_menu_load_from_cfg(void* setting, char *value)
     char *next = value, *start, *end;
     unsigned int menu_item_count = 0, i;
     bool main_menu_added = false;
+    bool included[MAX_MENU_ITEMS] = { false };
 
     if (*value == '-')
     {
@@ -613,8 +622,9 @@ void root_menu_load_from_cfg(void* setting, char *value)
             *end = '\0';
         for (i=0; i<MAX_MENU_ITEMS; i++)
         {
-            if (*start && !strcmp(start, menu_table[i].string))
+            if (*start && !included[i] && !strcmp(start, menu_table[i].string))
             {
+                included[i] = true;
                 root_menu__[menu_item_count++] = (struct menu_item_ex *)menu_table[i].item;
                 if (menu_table[i].item == &menu_)
                     main_menu_added = true;
@@ -622,7 +632,7 @@ void root_menu_load_from_cfg(void* setting, char *value)
             }
         }
     }
-    if (!main_menu_added)
+    if (!main_menu_added && menu_item_count < MAX_MENU_ITEMS)
         root_menu__[menu_item_count++] = (struct menu_item_ex *)&menu_;
     root_menu_.flags |= MENU_ITEM_COUNT(menu_item_count);
     *(bool*)setting = true;
@@ -702,7 +712,7 @@ static int item_callback(int action,
 static int get_selection(int last_screen)
 {
     int i;
-    int len = ARRAYLEN(root_menu__);
+    int len = MENU_GET_COUNT(root_menu_.flags);
     for(i=0; i < len; i++)
     {
         if (((root_menu__[i]->flags&MENU_TYPE_MASK) == MT_RETURN_VALUE) &&

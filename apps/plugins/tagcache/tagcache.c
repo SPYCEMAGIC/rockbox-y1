@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -855,6 +856,11 @@ enum plugin_status plugin_start(const void* parameter)
 {
     (void) parameter;
 
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+    /* The standalone writer cannot participate in generation switching. */
+    rb->splash(2*HZ, "Use Database settings on Y2");
+    return PLUGIN_ERROR;
+#endif
     /* Turn off backlight timeout */
     backlight_ignore_timeout();
 

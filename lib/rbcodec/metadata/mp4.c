@@ -1,3 +1,4 @@
+/* Modified for the Y2 player, 2026-12-28. See the branch README and Git history. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -68,6 +69,7 @@
 #define MP4_stbl FOURCC('s', 't', 'b', 'l')
 #define MP4_stsd FOURCC('s', 't', 's', 'd')
 #define MP4_stts FOURCC('s', 't', 't', 's')
+#define MP4_tref FOURCC('t', 'r', 'e', 'f')
 #define MP4_trak FOURCC('t', 'r', 'a', 'k')
 #define MP4_trkn FOURCC('t', 'r', 'k', 'n')
 #define MP4_udta FOURCC('u', 'd', 't', 'a')
@@ -606,7 +608,7 @@ static bool read_mp4_tags(int fd, struct mp3entry* id3,
 }
 
 static bool read_mp4_container(int fd, struct mp3entry* id3, 
-                               uint32_t size_left)
+                               uint32_t size_left, uint32_t parent)
 {
     uint32_t size    = 0;
     uint32_t type    = 0;
@@ -616,6 +618,7 @@ static bool read_mp4_container(int fd, struct mp3entry* id3,
     
     do
     {
+        uint32_t available = size_left;
         size_left = read_mp4_atom(fd, &size, &type, size_left);
         
         /* DEBUGF("Atom: '%c%c%c%c' (0x%08lx, %lu bytes left)\n", 
@@ -645,7 +648,7 @@ static bool read_mp4_container(int fd, struct mp3entry* id3,
         case MP4_mdia:
         case MP4_stbl:
         case MP4_trak:
-            rc = read_mp4_container(fd, id3, size);
+            rc = read_mp4_container(fd, id3, size, type);
             size = 0;
             break;
         
@@ -661,7 +664,7 @@ static bool read_mp4_container(int fd, struct mp3entry* id3,
         case MP4_minf:
             if (handler == MP4_soun)
             {
-                rc = read_mp4_container(fd, id3, size);
+                rc = read_mp4_container(fd, id3, size, type);
                 size = 0;
             }
             break;
@@ -669,7 +672,7 @@ static bool read_mp4_container(int fd, struct mp3entry* id3,
         case MP4_stsd:
             lseek(fd, 8, SEEK_CUR);
             size -= 8;
-            rc = read_mp4_container(fd, id3, size);
+            rc = read_mp4_container(fd, id3, size, type);
             size = 0;
             break;
         
@@ -784,24 +787,66 @@ static bool read_mp4_container(int fd, struct mp3entry* id3,
             }
             break;
 
-        case MP4_chpl:
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+        case MP4_tref:
+            /* Defer sample table I/O to playback when cues are enabled. */
+            if (parent == MP4_trak && !id3->has_embedded_cuesheet &&
+                available >= 8 && size >= 12 && size <= available - 8)
             {
-                /* ADDME: add support for real chapters. Right now it's only
-                 * used for Nero's gapless hack */
-                uint8_t chapters   = 0;
+                off_t pos = lseek(fd, 0, SEEK_CUR);
+                if (pos > 0)
+                {
+                    id3->embedded_cuesheet.pos = pos;
+                    id3->embedded_cuesheet.size = 0;
+                    id3->embedded_cuesheet.encoding = CUE_FORMAT_MP4_QT;
+                    id3->has_embedded_cuesheet = true;
+                }
+            }
+            break;
+#endif
+        case MP4_chpl:
+            /* A chapter start is not an encoder delay. Never overwrite
+             * iTunSMPB or trim away the opening of an audiobook on Android. */
+            if (available < 8 || size > available - 8)
+            {
+                /* Malformed size: stop at the end of this container. */
+                size = available >= 8 ? available - 8 : 0;
+                size_left = 0;
+                break;
+            }
+#if CONFIG_PLATFORM & PLATFORM_ANDROID
+            if (parent == MP4_udta &&
+                (!id3->has_embedded_cuesheet ||
+                 id3->embedded_cuesheet.encoding == CUE_FORMAT_MP4_QT) &&
+                size >= 14 && size <= 9 + 255 * (9 + 255))
+            {
+                off_t pos = lseek(fd, 0, SEEK_CUR);
+                if (pos > 0)
+                {
+                    id3->embedded_cuesheet.pos = pos;
+                    id3->embedded_cuesheet.size = size;
+                    id3->embedded_cuesheet.encoding = CUE_FORMAT_MP4_CHPL;
+                    id3->has_embedded_cuesheet = true;
+                }
+            }
+#else
+            (void)parent;
+            /* Preserve the legacy Nero gapless convention on other ports. */
+            if (size >= 17)
+            {
+                uint8_t chapters = 0;
                 uint64_t timestamp = 0;
-
                 lseek(fd, 8, SEEK_CUR);
                 read_uint8(fd, &chapters);
                 size -= 9;
-
-                /* the first chapter will be used as the lead_trim */
-                if (chapters > 0) {
+                if (chapters > 0)
+                {
                     read_uint64be(fd, &timestamp);
                     id3->lead_trim = (timestamp * id3->frequency) / 10000000;
                     size -= 8;
                 }
             }
+#endif
             break;
 
         default:
@@ -824,7 +869,7 @@ bool get_mp4_metadata(int fd, struct mp3entry* id3)
     id3->filesize = 0;
     errno = 0;
 
-    if (read_mp4_container(fd, id3, filesize(fd)) && (errno == 0) 
+    if (read_mp4_container(fd, id3, filesize(fd), 0) && (errno == 0)
         && (id3->samples > 0) && (id3->frequency > 0) 
         && (id3->filesize > 0))
     {
