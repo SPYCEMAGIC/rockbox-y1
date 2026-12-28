@@ -33,6 +33,10 @@ def check_notices(inner, dex):
         if inner.get('.rockbox/' + dst) != (ROOT / src).read_bytes():
             raise ValueError('Missing or altered notice ' + dst)
     for name in ('MacClassic', 'MacClassic-Dark'):
+        config = inner.get('.rockbox/themes/' + name + '.cfg', b'')
+        for credit in (b'Billy Blair', b'P Poorten', b'rockbox-y1'):
+            if credit not in config or credit not in inner['.rockbox/docs/Y2-ASSETS.txt']:
+                raise ValueError('Missing conversion credit ' + name)
         skin = inner.get('.rockbox/wps/' + name + '.wps', b'')
         if b'Billy Blair' not in skin or b'CC-BY-SA 3.0' not in skin:
             raise ValueError('Missing attribution ' + name)

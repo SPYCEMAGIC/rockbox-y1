@@ -2,6 +2,7 @@ Rockbox Y2 · Artwork and font notices
 
 MacClassic and MacClassic-Dark
 Original MacClassic theme by Billy Blair. Based on the Apple Mac theme.
+The build list credits P Poorten for the 320 × 240 conversion.
 The original headers identify the Y1 port as rockbox-y1 and credit the
 dark conversion to “Assistant”. The adaptations include 480 × 360 scaling,
 extended text areas, a repositioned volume icon and inverted colours in
