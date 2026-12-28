@@ -230,3 +230,16 @@ Ordered by priority
 #### Connectivity
 
 - Fetch podcasts via rss (dependent on wifi)
+
+## Android packaging checks for developers
+
+The Y2 service checks the resources shipped in the stock source build, including MacClassic and its dark variant. Extra themes remain optional. The pitch and folder viewers are copied from packaged resources to private app storage. To test the installer on a host with JDK 17 and check a trusted local Android build, run these commands from this branch.
+
+```sh
+out=$(mktemp -d)
+javac --release 7 -proc:none -d "$out" tools/y2-check/TestViewers.java android/src/org/rockbox/Y2ViewerInstaller.java
+java -ea -cp "$out" org.rockbox.TestViewers "$out"
+python3 -B tools/y2-check/resources.py /path/to/rockbox_unsigned.apk
+```
+
+Pass a second local APK to compare nested payloads and exact archive bytes. A failure on differing archive bytes means build reproducibility remains open. These checks do not establish device compatibility or permission to release.

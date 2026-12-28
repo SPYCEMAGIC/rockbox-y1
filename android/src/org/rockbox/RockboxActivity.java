@@ -1,3 +1,4 @@
+/* Y2 viewer installation and resource validation, modified 2026-12-28. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -225,7 +226,7 @@ public class RockboxActivity extends Activity
                         setServiceActivity(true);
                         break;
                     case RockboxService.RESULT_ERROR_OCCURED:
-                        Toast.makeText(RockboxActivity.this, resultData.getString("error"), Toast.LENGTH_LONG);
+                        Toast.makeText(RockboxActivity.this, resultData.getString("error"), Toast.LENGTH_LONG).show();
                         break;
                     case RockboxService.RESULT_ROCKBOX_EXIT:
                         finish();

@@ -1,3 +1,4 @@
+/* Y2 viewer installation and resource validation, modified 2026-12-28. */
 /***************************************************************************
  *             __________               __   ___.
  *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
@@ -25,7 +26,6 @@ import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
@@ -67,20 +67,16 @@ import android.util.Log;
 public class RockboxService extends Service
 {
     private static final String Y2_CONFIG_VERSION = "27";
-    private static final String Y2_RESOURCE_VERSION = "29";
+    private static final String Y2_RESOURCE_VERSION = "y2-player-151";
     private static final String Y2_RESOURCE_MARKER = "y2_resource_version.txt";
     private static final String[] Y2_REQUIRED_RESOURCE_FILES = {
-        "themes/iClassic-MOD.cfg",
-        "wps/iClassic-MOD.wps",
-        "themes/iClassic.cfg",
-        "themes/PodOne.cfg",
-        "wps/PodOne.wps",
-        "themes/SNAZZ3.cfg",
-        "wps/SNAZZ3.wps",
-        "themes/OneBitMono.cfg",
-        "wps/OneBitMono.wps",
-        "wps/OneBitMono.sbs",
-        "wps/OneBitMono/progressbar.bmp",
+        "themes/MacClassic-Dark.cfg",
+        "themes/MacClassic.cfg",
+        "wps/MacClassic-Dark.wps",
+        "wps/MacClassic.wps",
+        "backdrops/MacClassic480-Dark.bmp",
+        "backdrops/MacClassic480.bmp",
+        "fonts/24-Terminus-Bold.fnt",
         "rocks/demos/pictureflow.rock",
         "rocks/demos/pictureflow_emptyslide.bmp",
         "rocks/demos/pictureflow_splash.bmp"
@@ -221,21 +217,7 @@ public class RockboxService extends Service
                 Y2Marker.write(RockboxService.this, "RockboxService:rockbox thread start");
                 final int BUFFER = 8*1024;
                 String rockboxDirPath = "/storage/sdcard0/.rockbox";
-                String rockboxCreditsPath = "/data/data/org.rockbox/app_rockbox/rockbox/rocks/viewers";
-                String rockboxSdDirPath = "/storage/sdcard0/.rockbox";
-                String sdViewersPath = "/storage/sdcard0/.rockbox/rocks/viewers";
-
-                /* Check if credits.rock exists in internal app directory */
-                File internalCreditsFile = new File(rockboxCreditsPath, "credits.rock");
-                File sdViewersDir = new File(sdViewersPath);
-
-                /* If internal credits file doesn't exist and SD viewers directory exists, copy it */
-                if (!internalCreditsFile.exists() && sdViewersDir.exists() && sdViewersDir.isDirectory()) {
-                    Logger.d("Internal credits.rock not found, copying viewers from SD card");
-                    Y2Marker.write(RockboxService.this,
-                            "RockboxService:copying viewers from shared storage");
-                    copyViewersFolder(sdViewersPath, rockboxCreditsPath);
-                }
+                String rockboxSdDirPath = rockboxDirPath;
 
                 /* the following block unzips libmisc.so, which contains the files 
                  * we ship, such as themes. It's needed to put it into a .so file
@@ -276,7 +258,7 @@ public class RockboxService extends Service
                     System.loadLibrary("rockbox");
                     Y2Marker.write(RockboxService.this,
                             "RockboxService:System.loadLibrary rockbox success"
-                            + " build=beta-v2.5-stock-3.2.0-dark-default-rc1 versionCode=137");
+                            + " build=y2-development-151");
                     putResult(RESULT_LIB_LOADED, bdata);
                     Y2Marker.write(RockboxService.this,
                             "RockboxService:RESULT_LIB_LOADED sent");
@@ -355,6 +337,19 @@ public class RockboxService extends Service
                         bundle.putString("error", getString(R.string.error_extraction));
                         putResult(RESULT_ERROR_OCCURED, bundle);
                     }
+                }
+
+                // VIEWERS_DIR uses app-private storage. Never import executable
+                // viewers from shared storage or rely on a theme cache marker.
+                try {
+                    File base = getDir("rockbox", MODE_PRIVATE);
+                    Y2ViewerInstaller.sync(libMisc, new File(base, "rockbox/rocks/viewers"));
+                } catch (IOException e) {
+                    Y2Marker.write(RockboxService.this, "Viewer installation failed", e);
+                    Bundle error = new Bundle();
+                    error.putString("error", getString(R.string.error_extraction));
+                    putResult(RESULT_ERROR_OCCURED, error);
+                    // Viewer failures must not block playback or boot readiness.
                 }
 
                 logStorageAndDatabaseState("before-config");
@@ -636,7 +631,7 @@ public class RockboxService extends Service
         boolean present = true;
         for (int i = 0; i < Y2_REQUIRED_RESOURCE_FILES.length; i++) {
             File file = new File(rbDir, Y2_REQUIRED_RESOURCE_FILES[i]);
-            boolean exists = file.exists();
+            boolean exists = file.isFile() && file.length() > 0;
             Y2Marker.write(this, "ResourceCheck: requiredFile path="
                     + file.getAbsolutePath()
                     + " exists=" + exists
@@ -1239,47 +1234,7 @@ public class RockboxService extends Service
 
     public void reportNativeCoreReady() {
         Y2Marker.write(this,
-                "NativeCore:ready build=beta-v2.5-stock-3.2.0-dark-default-rc1 versionCode=137");
+                "NativeCore:ready build=y2-development-151");
     }
 
-    private void copyViewersFolder(String sourceDir, String destDir) {
-        File srcDir = new File(sourceDir);
-        File destDirFile = new File(destDir);
-
-        if (!srcDir.exists() || !srcDir.isDirectory()) {
-            Logger.d("Source viewers directory not found: " + sourceDir);
-            return;
-        }
-
-        if (!destDirFile.exists()) {
-            destDirFile.mkdirs();
-        }
-
-        File[] files = srcDir.listFiles();
-        if (files == null) {
-            Logger.d("Error listing files in source viewers directory: " + sourceDir);
-            return;
-        }
-
-        for (File file : files) {
-            if (file.isDirectory()) {
-                copyViewersFolder(file.getAbsolutePath(), destDirFile.getAbsolutePath() + File.separator + file.getName());
-            } else {
-                try {
-                    BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file));
-                    BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(new File(destDirFile, file.getName())));
-                    byte[] buffer = new byte[1024];
-                    int bytesRead;
-                    while ((bytesRead = bis.read(buffer)) != -1) {
-                        bos.write(buffer, 0, bytesRead);
-                    }
-                    bos.flush();
-                    bos.close();
-                    bis.close();
-                } catch (IOException e) {
-                    Logger.d("Error copying file: " + file.getAbsolutePath(), e);
-                }
-            }
-        }
-    }
 }
