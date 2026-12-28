@@ -51,7 +51,7 @@ bash tools/y2-build/unsigned.sh "$out/two" "$image"
 python3 -B tools/y2-check/resources.py "$out/one/rockbox_unsigned.apk" "$out/two/rockbox_unsigned.apk"
 ```
 
-Each run records the source commit, toolchain ID, manifest inspection, APK SHA-256 and unsigned APK. The resource check requires 14 files including both viewers. Different container metadata can change APK hashes even if extracted file contents match. Treat any mismatch as unresolved. Report only the changed member names, tool versions and public commit ID.
+Each run records the source commit, toolchain ID, manifest inspection, APK SHA-256 and unsigned APK. The resource check requires 14 files including both viewers. The build normalises ordering and timestamps in the unsigned APK, resource ZIP and voice archive before four-byte alignment. It checks all member payloads and permissions against the original. Never apply this step to signed files. Repeat with the same commit and image, then require identical APK bytes. Treat any mismatch as unresolved. Report only the changed member names, tool versions and public commit ID.
 
 If configuration fails, check the SDK paths, compiler version, available AMD64 support and whether build-tools 19.1.0 includes aapt. If resources fail, compare RockboxService.java with the ZIP inside libmisc.so. Do not copy a device's .rockbox folder into the build. The legacy install, signing and toolchain-download scripts are outside this procedure.
 

@@ -29,6 +29,11 @@ git archive "$commit" | docker run --rm -i --pull never --platform linux/amd64 \
     grep -q "^#define LCD_WIDTH 480$" autoconf.h
     grep -q "^#define LCD_HEIGHT 360$" autoconf.h
     make -j4 unsigned-apk
+    mv rockbox_unsigned.apk original.apk
+    python3 -B /tmp/src/tools/y2-build/normalize_unsigned.py original.apk stable.apk
+    zipalign 4 stable.apk rockbox_unsigned.apk
+    zipalign -c 4 rockbox_unsigned.apk
+    python3 -B /tmp/src/tools/y2-build/compare_payloads.py original.apk rockbox_unsigned.apk
     unzip -tq rockbox_unsigned.apk
     aapt dump xmltree rockbox_unsigned.apk AndroidManifest.xml > manifest.txt
     grep -q "android:debuggable.*)0x0$" manifest.txt

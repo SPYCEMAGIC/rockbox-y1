@@ -8,12 +8,13 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
+      - run: python3 -B tools/y2-build/test_normalize.py
       - name: Run synthetic database and audiobook smoke tests
         run: python3 -B tools/y2-check/run.py
       - name: Check viewer installation
