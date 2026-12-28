@@ -2,14 +2,14 @@
 <!-- Y2 development player profile, modified 2026-12-28 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
 	package="org.rockbox"
-	android:versionCode="152"
-	android:versionName="y2-development-152"
+	android:versionCode="155"
+	android:versionName="y2-development-155"
 	android:installLocation="auto">
 	<application android:icon="@drawable/launcher" 
 		android:label="@string/app_name" 
 		android:debuggable="false">
 
-		<activity android:name=".RockboxActivity"
+		<activity android:name=".RockboxActivity" android:exported="true"
 			android:launchMode="singleTask"
 			android:label="@string/app_name"
 			android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
@@ -39,7 +39,7 @@
 			android:screenOrientation="landscape"
 			android:configChanges="orientation|keyboardHidden" />
 
-		<activity android:name=".Y2FirmwareHomeActivity"
+		<activity android:name=".Y2FirmwareHomeActivity" android:exported="true"
 			android:launchMode="singleTask"
 			android:label="Y2 Firmware Route"
 			android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
@@ -53,7 +53,7 @@
 			</intent-filter>
 		</activity>
 
-		<service android:name=".RockboxService">
+		<service android:name=".RockboxService" android:exported="false">
 			<intent-filter>
 				<action android:name="android.intent.action.MAIN" />
 				<action android:name="android.intent.action.MEDIA_BUTTON" />
@@ -132,7 +132,7 @@
 		</receiver>
 
     <!-- Widgets -->
-    <receiver android:name=".widgets.RockboxWidgetProvider4x1"
+    <receiver android:name=".widgets.RockboxWidgetProvider4x1" android:exported="false"
               android:label="@string/appwidget_label_4x1">
       <intent-filter>
         <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
@@ -144,7 +144,7 @@
                  android:resource="@xml/appwidget_provider_4x1" />
     </receiver>
 
-    <receiver android:name=".widgets.RockboxWidgetProvider2x2"
+    <receiver android:name=".widgets.RockboxWidgetProvider2x2" android:exported="false"
               android:label="@string/appwidget_label_2x2">
       <intent-filter>
         <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
@@ -156,7 +156,7 @@
                  android:resource="@xml/appwidget_provider_2x2" />
     </receiver>
 
-    <receiver android:name=".widgets.RockboxWidgetProvider3x3"
+    <receiver android:name=".widgets.RockboxWidgetProvider3x3" android:exported="false"
               android:label="@string/appwidget_label_3x3">
       <intent-filter>
         <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
@@ -168,7 +168,7 @@
                  android:resource="@xml/appwidget_provider_3x3" />
     </receiver>
     <!-- Widget configuration -->
-    <activity android:name=".widgets.RockboxWidgetConfigure">
+    <activity android:name=".widgets.RockboxWidgetConfigure" android:exported="true">
       <intent-filter>
         <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
       </intent-filter>

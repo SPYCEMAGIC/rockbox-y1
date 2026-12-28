@@ -15,6 +15,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -B tools/y2-build/test_normalize.py
+      - run: python3 -B tools/y2-check/test_notices.py
       - name: Run synthetic database and audiobook smoke tests
         run: python3 -B tools/y2-check/run.py
       - name: Check viewer installation

@@ -639,6 +639,15 @@ sub buildzip {
         copy("$ROOT/docs/$_", "$temp_dir/docs/$_");
     }
 
+    # The Android profile also bundles a single font when the full font pack is off.
+    if ($modelname =~ /android/) {
+        glob_mkdir("$temp_dir/fonts");
+        copy("$ROOT/fonts/COPYING", "$temp_dir/fonts/COPYING-fonts.txt")
+            or die "Cannot include font licence: $!";
+        copy("$ROOT/docs/Y2-ASSETS.txt", "$temp_dir/docs/Y2-ASSETS.txt")
+            or die "Cannot include theme attribution: $!";
+    }
+
     # Now do the WPS dance
     if(-d "$ROOT/wps") {
         my $wps_build_cmd="perl $ROOT/wps/wpsbuild.pl ";
