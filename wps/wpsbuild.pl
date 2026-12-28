@@ -1,4 +1,5 @@
 #!/usr/bin/perl
+# Y2 modification 2026-12-28. Emit skin files in a stable order.
 #             __________               __   ___.
 #   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
 #   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
@@ -225,7 +226,7 @@ sub copywps
         $dir = $1;
 
         # copy fully-fledged wps, sbs, etc. including graphics
-        foreach my $ext (keys %skinfiles) {
+        foreach my $ext (sort keys %skinfiles) {
             next unless ($skinfiles{$ext});
             $file = $skinfiles{$ext};
             system("cp $dir/$file $tempdir/wps/$theme.$ext");
@@ -269,7 +270,7 @@ MOO
                      "rwps" => $rwps,
                      "rsbs" => $rsbs,
                      "rfms" => $rfms);
-    for my $skin (keys %skinfiles) {
+    for my $skin (sort keys %skinfiles) {
         my $val = $skinfiles{$skin};
         if (!defined($val)) {
             # dont put value if not defined (e.g. rwps when there's no remote)
