@@ -287,23 +287,17 @@ public class RockboxService extends Service
                         while(e.hasMoreElements())
                         {
                            ZipEntry entry = (ZipEntry) e.nextElement();
-                           File file;
-                           /* strip off /.rockbox when extracting */
-                           String fileName = entry.getName();
-                           int slashIndex = fileName.indexOf('/', 1);
-                           /* codecs are now stored as libs, only keep rocks on internal */
-                           if(extractToSd == false
-                               || fileName.substring(slashIndex).startsWith("/rocks"))
-                           {
-                               file = new File(rockboxDirPath + fileName.substring(slashIndex));
-                           }
-                           else
-                           {
-                               file = new File(rockboxSdDirPath + fileName.substring(slashIndex));
-                           }
-
                            if (!entry.isDirectory())
                            {
+                               String name = entry.getName();
+                               if (!name.startsWith(".rockbox/") || name.length() <= 9)
+                                   throw new IOException("Unexpected resource prefix");
+                               File root = new File(!extractToSd || name.startsWith(".rockbox/rocks/")
+                                       ? rockboxDirPath : rockboxSdDirPath).getCanonicalFile();
+                               File file = new File(root, name.substring(9));
+                               if (!file.getCanonicalPath().startsWith(root.getPath() + File.separator)
+                                       || !file.getCanonicalFile().equals(file))
+                                   throw new IOException("Unexpected resource destination");
                                /* Create the parent folders if necessary */
                                File folder = new File(file.getParent());
                                if (!folder.exists())

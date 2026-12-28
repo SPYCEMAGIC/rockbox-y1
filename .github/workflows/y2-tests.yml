@@ -22,3 +22,4 @@ jobs:
         run: |
           export PATH="$(/usr/libexec/java_home -v 17)/bin:$PATH"
           bash tools/y2-check/viewers.sh
+          bash tools/y2-check/migration.sh

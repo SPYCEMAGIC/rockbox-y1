@@ -34,7 +34,10 @@ final class Y2ViewerInstaller {
                 String name = entry.getName().substring(PREFIX.length());
                 if (!name.matches("[A-Za-z0-9_.-]+[.]rock"))
                     continue;
-                File dest = new File(dir, name);
+                File dest = new File(dir.getCanonicalFile(), name);
+                if (!dest.getCanonicalPath().startsWith(dir.getCanonicalPath() + File.separator)
+                        || !dest.getCanonicalFile().equals(dest))
+                    throw new IOException("Unexpected viewer destination");
                 if (dest.isFile() && dest.length() == entry.getSize()
                         && matches(dest, zip, entry, buffer))
                     continue;
