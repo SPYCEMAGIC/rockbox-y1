@@ -1,0 +1,22 @@
+name: Y2 offline checks
+on:
+  pull_request:
+    branches: [development/y2-player]
+  push:
+    branches: [development/y2-player]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Run synthetic database and audiobook smoke tests
+        run: python3 -B tools/y2-check/run.py
+      - name: Check viewer installation
+        run: |
+          export PATH="$(/usr/libexec/java_home -v 17)/bin:$PATH"
+          bash tools/y2-check/viewers.sh
