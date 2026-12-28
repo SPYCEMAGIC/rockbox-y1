@@ -69,14 +69,14 @@ int main(int argc, char **argv) {
     src = work/'chapters.c'
     src.write_text(c)
     flags = ['-include',DB/'host.h','-O1','-std=gnu11','-D__PCTOOL__','-DDBTOOL',
-             '-DROCKBOX','-DAPPLICATION=1','-DDEBUG','-fno-strict-aliasing',
+             '-DROCKBOX','-DAPPLICATION=1','-DDEBUG','-ffunction-sections','-fdata-sections','-fno-strict-aliasing',
              '-fsanitize=address,undefined','-fno-sanitize-recover=all']
     includes = ['-I'+str(DB)] + ['-I'+i for i in INCLUDES]
     sources = [src, *SOURCES, 'apps/qt_chapters.c']
     for folder in ['lib/rbcodec/metadata', 'lib/fixedpoint']:
         sources.extend(sorted((ROOT/folder).glob('*.c')))
     exe=work/'chapters'
-    cmd=['clang',*flags,*includes,*sources,'-Wl,-dead_strip','-o',exe]
+    cmd=['clang',*flags,*includes,*sources,('-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections'),'-o',exe]
     p=subprocess.run(cmd,cwd=ROOT,capture_output=True,text=True)
     if p.returncode:
         print('\n'.join(l for l in p.stderr.splitlines() if 'error:' in l or 'referenced from' in l))
