@@ -1696,13 +1696,21 @@ int open_utf8(const char* pathname, int flags)
     }
     else
     {
-        ret = read(fd, bom, BOM_UTF_8_SIZE);
-        /* check for BOM */
-        if (ret == BOM_UTF_8_SIZE)
+        size_t used = 0;
+        do
         {
-            if(memcmp(bom, BOM_UTF_8, BOM_UTF_8_SIZE))
-                lseek(fd, 0, SEEK_SET);
-        }
+            ret = read(fd, bom + used, sizeof(bom) - used);
+            if (ret <= 0)
+                break;
+            used += ret;
+        } while (used < sizeof(bom));
+
+        /* Restore even a short non-BOM file. A failed rewind would
+         * silently remove the beginning of the first setting. */
+        if (ret >= 0 && used &&
+            (used < sizeof(bom) || memcmp(bom, BOM_UTF_8, sizeof(bom))) &&
+            lseek(fd, 0, SEEK_SET) < 0)
+            ret = -1;
     }
     /* read or write failure, do not continue */
     if (ret < 0)

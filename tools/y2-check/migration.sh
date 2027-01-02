@@ -17,5 +17,5 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
 PY
 fi
 cd "$(dirname "$0")/../.."
-javac --release 7 -proc:none -d "$out" tools/y2-check/migration/*.java
+javac --release 7 -proc:none -d "$out" tools/y2-check/migration/*.java android/src/org/rockbox/Y2Resources.java
 java -ea -cp "$out" org.rockbox.TestResources "$out" "$out/libmisc.zip"

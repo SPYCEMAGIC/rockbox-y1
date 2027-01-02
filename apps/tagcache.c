@@ -5051,7 +5051,7 @@ static void NO_INLINE check_ignore(const char *dirname,
 }
 
 /* max roots on native. on application more can be added via malloc() */
-#define MAX_STATIC_ROOTS 12
+#define MAX_STATIC_ROOTS TAGCACHE_MAX_SCAN_ROOTS
 
 static struct search_roots_ll {
     const char *path;

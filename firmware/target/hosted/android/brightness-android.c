@@ -142,4 +142,23 @@ int android_brightness_get_percent(void)
     return (int)result;
 }
 
+int android_display_timeout(int expected_ms, int requested_ms)
+{
+    JNIEnv *env = env_ptr;
+    if (!env || !RockboxService_class || !RockboxService_instance)
+        return -1;
+    jmethodID method = (*env)->GetMethodID(env, RockboxService_class,
+                                           "displayTimeout", "(II)I");
+    int result = -1;
+    if (method && !(*env)->ExceptionCheck(env))
+        result = (*env)->CallIntMethod(env, RockboxService_instance, method,
+                                       (jint)expected_ms, (jint)requested_ms);
+    if ((*env)->ExceptionCheck(env))
+    {
+        (*env)->ExceptionClear(env);
+        return -1;
+    }
+    return result;
+}
+
 #endif /* CONFIG_PLATFORM & PLATFORM_ANDROID */ 

@@ -4,6 +4,12 @@
 
 [Start contributing](CONTRIBUTING.md) · [Architecture and test map](docs/Y2-DEVELOPMENT.md) · [Build an unsigned APK](tools/y2-build/README.md) · [Report privately](SECURITY.md)
 
+## Player 156 · source review
+
+[Issue 52](https://github.com/SPYCEMAGIC/Y2-Rockbox/issues/52) reported an empty LCD menu. Thanks to adamj02090830 for the report and proposed controls. This implementation reuses the brightness slider and offers a device-wide Android screen timeout from 15 seconds to 30 minutes. Back cancels timeout selection. Boot brightness is tracked separately.
+
+Database and autoresume selections retain unavailable and nested paths. Rows marked ? can be deselected. An edit that exceeds storage or scan capacity leaves the previous selection intact. The [restart and migration checks](tools/y2-check/migration/README.md) cover interrupted saves, stale viewers and recovery. Physical testing remains open.
+
 ## What changed on 28 December 2026
 
 * Development builds use their own version identity. Android application debugging is disabled. Legacy Y2 marker callbacks no longer install a crash handler or write snapshots to shared storage. Firmware USB debugging is controlled separately.

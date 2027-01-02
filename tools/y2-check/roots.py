@@ -15,7 +15,7 @@ stub=r'''
 #include <string.h>
 #include <stdio.h>
 #include <assert.h>
-#define MAX_STATIC_ROOTS 8
+#define MAX_STATIC_ROOTS TAGCACHE_MAX_SCAN_ROOTS
 #define MAX_PATH 260
 static char *resolve_test(char *p, char *out) {
     if (!strcmp(p,"/storage/sdcard1/Music") || !strcmp(p,"/sdcard/Music") || !strcmp(p,"custom")) {
@@ -30,6 +30,10 @@ static char *resolve_test(char *p, char *out) {
 }
 #define realpath(a,b) resolve_test((char *)(a),(b))
 '''
+header = (Path(os.environ['CHECK_ROOT'])/'apps/tagcache.h').read_text()
+stub += next(l for l in header.splitlines()
+             if l.startswith('#define TAGCACHE_MAX_SCAN_ROOTS ')) + '\n'
+assert '#define MAX_STATIC_ROOTS TAGCACHE_MAX_SCAN_ROOTS' in s
 checks=r'''
 int main(void) {
     char *v[9]={"/storage/sdcard1/Music","/storage/sdcard0/Music","/sdcard/Music","/sdcard"};
@@ -47,7 +51,17 @@ int main(void) {
     }
     char *z[9]={"/a","/a/b","/"};
     assert(prepare_android_roots(z,3,&missing)&&!strcmp(z[0],"/")&&!z[1]);
-    puts("8 root selection checks passed");
+    char *full[MAX_STATIC_ROOTS+1];
+    char names[MAX_STATIC_ROOTS][16];
+    for(int i=0;i<MAX_STATIC_ROOTS;i++) {
+        snprintf(names[i],sizeof(names[i]),"/root%d",i);
+        full[i]=names[i];
+    }
+    full[MAX_STATIC_ROOTS]="sentinel";
+    assert(prepare_android_roots(full,MAX_STATIC_ROOTS,&missing));
+    assert(!full[MAX_STATIC_ROOTS]);
+    for(int i=0;i<MAX_STATIC_ROOTS;i++) assert(!strcmp(full[i],names[i]));
+    puts("PASS root selection and full scanner capacity");
 }'''
 with TemporaryDirectory(dir=d) as t:
  exe=Path(t)/'roots'

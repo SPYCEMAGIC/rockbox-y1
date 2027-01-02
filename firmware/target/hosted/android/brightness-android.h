@@ -13,4 +13,6 @@ int android_brightness_set_percent(int percent);
 /* Get current Android brightness as percentage (0-100) */
 int android_brightness_get_percent(void);
 
+int android_display_timeout(int expected_ms, int requested_ms);
+
 #endif /* BRIGHTNESS_ANDROID_H */ 
