@@ -57,19 +57,6 @@ struct folder {
 
 static char *buffer_front, *buffer_end;
 
-static struct
-{
-    int32_t len; /* keeps count versus maxlen to give buffer full notification */
-    uint32_t val; /* hash of all selected items */
-    char buf[3];/* address used as identifier -- only \0 written to it */
-    char maxlen_exceeded; /*0,1*/
-} hashed;
-
-static inline void get_hash(const char *key, uint32_t *hash, int len)
-{
-    *hash = rb->crc_32(key, len, *hash);
-}
-
 static char* folder_alloc(size_t size)
 {
     char* retval;
@@ -233,20 +220,23 @@ fail:
 
 struct folder* load_root(void)
 {
-    static struct child root_child;
+    /* One slash row plus at most one extra row per saved path.
+     * Each nonempty name after the first requires a separator too. */
+    static struct child rows[1 + (MAX_PATHNAME + 1) / 2];
     /* reset the root for each call */
-    root_child.name = "/";
-    root_child.folder = NULL;
-    root_child.state = COLLAPSED;
+    rows[0].name = "/";
+    rows[0].folder = NULL;
+    rows[0].state = COLLAPSED;
 
     static struct folder root = {
         .name = "",
-        .children = &root_child,
+        .children = rows,
         .children_count = 1,
         .depth = 0,
         .previous = NULL,
     };
 
+    root.children_count = 1;
     return &root;
 }
 
@@ -307,6 +297,8 @@ static const char * folder_get_name(int selected_item, void * data,
             *buf++ = '\t';
     }
     *buf = '\0';
+    if (parent == root && this != root->children)
+        rb->strlcat(buffer, "? ", buffer_len);
     rb->strlcat(buffer, this->name, buffer_len);
 
     if (this->state == EACCESS)
@@ -365,6 +357,13 @@ static int folder_action_callback(int action, struct gui_synclist *list)
     struct child *this = find_index(root, list->selected_item, &parent), *child;
     int i;
 
+    /* Unresolved and nested saved paths can toggle without expanding. */
+    if (parent == root && this != root->children &&
+        (action == ACTION_STD_OK || action == ACTION_STD_CONTEXT))
+    {
+        this->state = this->state == SELECTED ? COLLAPSED : SELECTED;
+        return ACTION_REDRAW;
+    }
     if (action == ACTION_STD_OK)
     {
         switch (this->state)
@@ -433,6 +432,7 @@ static struct child* find_from_filename(const char* filename, struct folder *roo
     if (!root)
         return NULL;
     const char *slash = rb->strchr(filename, '/');
+    size_t len = slash ? (size_t)(slash - filename) : rb->strlen(filename);
     struct child *this;
 
     /* filenames beginning with a / are specially treated as the
@@ -455,138 +455,128 @@ static struct child* find_from_filename(const char* filename, struct folder *roo
     for (int i = 0; i < root->children_count; i++)
     {
         this = &root->children[i];
-        /* when slash == NULL n will be really large but \0 stops the compare */
-        if (rb->strncasecmp(this->name, filename, slash - filename) == 0)
+        if (rb->strlen(this->name) == len &&
+            rb->strncasecmp(this->name, filename, len) == 0)
         {
-            if (slash == NULL)
-            {   /* filename == XXX */
+            if (!slash)
                 return this;
-            }
-            else
-                goto cascade;
+            goto cascade;
         }
     }
     return NULL;
 
 cascade:
-    /* filename == XXX/YYY. cascade down */
-    child_set_state_expand(this, root);
-    while (slash[0] == '/') slash++; /* eat slashes */
+    while (*slash == '/') slash++;
+    if (!*slash)
+        return this;
+    /* The interactive expansion shortcut selects empty folders. During
+     * restoration a missing descendant must never select its parent. */
+    if (this->state == SELECTED)
+        return NULL;
+    if (child_set_state_expand(this, root) != EXPANDED)
+    {
+        if (this->state == SELECTED)
+            this->state = COLLAPSED;
+        return NULL;
+    }
     return find_from_filename(slash, this->folder);
 }
 
-static int select_paths(struct folder* root, const char* filenames)
+static int select_paths(struct folder *root, const char *filenames)
 {
-    /* Takes a list of filenames in a ':' delimited string
-       splits filenames at the ':' character loads each into buffer
-       selects each file in the folder list
+    /* Keep names alive while the list is open, including missing volumes. */
+    static char paths[MAX_PATHNAME + 1];
+    if (rb->strlcpy(paths, filenames, sizeof(paths)) >= sizeof(paths))
+        return -1;
 
-       if last item or only item the rest of the string is copied to the buffer
-       *End the last item WITHOUT the ':' character /.rockbox/eqs:/.rockbox/wps\0*
-   */
-    char buf[MAX_PATH];
-    const int buflen = sizeof(buf);
-
-    const char *fnp = filenames;
-    const char *lastfnp = fnp;
-    const char *sstr;
-    off_t len;
-
-    while (fnp)
+    /* Restore parents first. Otherwise selecting a parent hides previously
+     * loaded descendants and an unrelated edit silently drops their paths.
+     * Keep nested entries as separate rows: symlinks can resolve outside
+     * the parent and only the scanner can determine actual coverage. */
+    struct saved_path {
+        char *name;
+        unsigned depth;
+    } saved[(MAX_PATHNAME + 1) / 2];
+    int count = 0;
+    char *next;
+    for (char *path = paths; path; path = next)
     {
-        fnp = rb->strchr(fnp, ':');
-        if (fnp)
-        {
-            len = fnp - lastfnp;
-            fnp++;
-        }
-        else /* no ':' get the rest of the string */
-            len = rb->strlen(lastfnp);
-
-        sstr = lastfnp;
-        lastfnp = fnp;
-        if (len <= 0 || len > buflen)
+        next = rb->strchr(path, ':');
+        if (next)
+            *next++ = '\0';
+        if (!*path)
             continue;
-        rb->strlcpy(buf, sstr, len + 1);
-        struct child *item = find_from_filename(buf, root);
-        if (item)
-            item->state = SELECTED;
+        unsigned depth = 0;
+        for (char *p = path; *p; ++p)
+            if (*p != '/' && (p == path || p[-1] == '/'))
+                depth++;
+
+        int pos = count++;
+        while (pos && saved[pos - 1].depth > depth)
+        {
+            saved[pos] = saved[pos - 1];
+            pos--;
+        }
+        saved[pos].name = path;
+        saved[pos].depth = depth;
     }
 
+    for (int i = 0; i < count; i++)
+    {
+        char *path = saved[i].name;
+        struct child *item = *path == '/' ? find_from_filename(path, root) : NULL;
+        if (!item)
+        {
+            item = &root->children[root->children_count++];
+            item->name = path;
+            item->folder = NULL;
+        }
+        item->state = SELECTED;
+    }
     return 0;
 }
 
-static void save_folders_r(struct folder *root, char* dst, size_t maxlen, size_t buflen)
+/* Serialize into scratch storage. Never commit a subset on overflow. */
+static bool save_folders_r(struct folder *root, char *dst, size_t capacity)
 {
-    size_t len;
-    struct folder *curfolder;
-    char* name;
-
     for (int i = 0; i < root->children_count; i++)
     {
-        struct child *this = &root->children[i];
-        if (this->state == SELECTED)
+        struct child *item = &root->children[i];
+        if (item->state == EXPANDED)
         {
-            if (this->folder == NULL)
-            {
-                curfolder = root;
-                name = this->name;
-                logf("save_folders_r: this->name[%s]", name);
-            }
-            else
-            {
-                curfolder = this->folder->previous;
-                name = this->folder->name;
-                logf("save_folders_r: this->folder->name[%s]", name);
-            }
-
-            len = get_full_path(curfolder, buffer_front, buflen);
-
-            if (len + 2 >= buflen)
-                continue;
-
-            len += rb->snprintf(&buffer_front[len], buflen - len, "%s:", name);
-            logf("save_folders_r: [%s]", buffer_front);
-            if (dst != hashed.buf)
-            {
-                int dlen = rb->strlen(dst);
-                if (dlen + len >= maxlen)
-                    continue;
-                rb->strlcpy(&dst[dlen], buffer_front, maxlen - dlen);
-            }
-            else
-            {
-                if (hashed.len + len >= maxlen)
-                {
-                    hashed.maxlen_exceeded = 1;
-                    continue;
-                }
-                get_hash(buffer_front, &hashed.val, len);
-                hashed.len += len;
-            }
+            if (!save_folders_r(item->folder, dst, capacity))
+                return false;
         }
-        else if (this->state == EXPANDED)
-            save_folders_r(this->folder, dst, maxlen, buflen);
+        else if (item->state == SELECTED)
+        {
+            struct folder *parent = item->folder ? item->folder->previous : root;
+            const char *name = item->folder ? item->folder->name : item->name;
+            size_t used = rb->strlen(dst);
+            if (used)
+            {
+                if (used + 1 >= capacity)
+                    return false;
+                dst[used++] = ':';
+            }
+            char *path = dst + used;
+            size_t available = capacity - used;
+            size_t prefix = get_full_path(parent, path, available);
+            size_t len = rb->strlen(name);
+            if (!len || prefix >= available || len >= available - prefix)
+                return false;
+            rb->strlcpy(path + prefix, name, available - prefix);
+
+            /* The config parser trims whitespace and has no path escaping. */
+            if (rb->strchr(path, ':') || rb->strchr(path, '\n') ||
+                rb->strchr(path, '\r') || rb->strchr(" \t\v\f", name[len-1]))
+                return false;
+        }
     }
+    return true;
 }
 
-static uint32_t save_folders(struct folder *root, char* dst, size_t maxlen)
-{
-    hashed.len = 0;
-    hashed.val = 0;
-    hashed.maxlen_exceeded = 0;
-    size_t len = buffer_end - buffer_front;
-    dst[0] = '\0';
-    save_folders_r(root, dst, maxlen, len);
-    len = rb->strlen(dst);
-    /* fix trailing ':' */
-    if (len > 1) dst[len-1] = '\0';
-    /*Notify - user will probably not see save dialog if nothing new got added*/
-    if (hashed.maxlen_exceeded > 0) rb->splash(HZ *2, ID2P(LANG_SHOWDIR_BUFFER_FULL));
-    return hashed.val;
-}
-
-bool folder_select(char * header_text, char* setting, int setting_len)
+static bool folder_select(char *header_text, char *setting, int setting_len,
+                          bool database)
 {
     struct folder *root;
     struct simplelist_info info;
@@ -599,9 +589,15 @@ bool folder_select(char * header_text, char* setting, int setting_len)
 
     logf("folders in: %s", setting);
     /* Load previous selection(s) */
-    select_paths(root, setting);
-    /* get current hash to check for changes later */
-    uint32_t hash = save_folders(root, hashed.buf, setting_len);
+    char before[MAX_PATHNAME+1] = "";
+    char after[MAX_PATHNAME+1] = "";
+    if (setting_len <= 0 || (size_t)setting_len > sizeof(before) ||
+        select_paths(root, setting) != 0 ||
+        !save_folders_r(root, before, setting_len))
+    {
+        rb->splash(HZ * 2, ID2P(LANG_SHOWDIR_BUFFER_FULL));
+        return false;
+    }
     rb->simplelist_info_init(&info, header_text,
             count_items(root), root);
     info.get_name = folder_get_name;
@@ -612,16 +608,33 @@ bool folder_select(char * header_text, char* setting, int setting_len)
     rb->simplelist_show_list(&info);
     rb->global_settings->show_icons = show_icons;
     logf("folder_select %d bytes free", (int)(buffer_end - buffer_front));
-    /* done editing. check for changes */
-    if (hash != save_folders(root, hashed.buf, setting_len))
-    {  /* prompt for saving changes and commit if yes */
-        if (rb->yesno_pop(ID2P(LANG_SAVE_CHANGES)))
+    if (!save_folders_r(root, after, setting_len))
+    {
+        rb->splash(HZ * 2, ID2P(LANG_SHOWDIR_BUFFER_FULL));
+        return false;
+    }
+    if (!rb->strcmp(before, after))
+        return false;
+
+    /* The scanner checks the raw list before eliminating aliases. Include
+     * unavailable rows, but do not impose a database limit on autoresume. */
+    if (database)
+    {
+        int roots = 1;
+        for (const char *p = after; *p; ++p)
         {
-            save_folders(root, setting, setting_len);
-            rb->settings_save();
-            logf("folders out: %s", setting);
-            return true;
+            if (*p == ':' && ++roots > TAGCACHE_MAX_SCAN_ROOTS)
+            {
+                rb->splash(HZ * 2, ID2P(LANG_SHOWDIR_BUFFER_FULL));
+                return false;
+            }
         }
+    }
+    if (rb->yesno_pop(ID2P(LANG_SAVE_CHANGES)))
+    {
+        rb->strlcpy(setting, after, setting_len);
+        rb->settings_save();
+        return true;
     }
     return false;
 }
@@ -638,7 +651,7 @@ enum plugin_status plugin_start(const void* parameter)
         {
             if (folder_select(rb->str(LANG_AUTORESUME),
                               rb->global_settings->autoresume_paths,
-                              MAX_PATHNAME+1))
+                              MAX_PATHNAME+1, false))
             {
                 return 1;
             }
@@ -646,7 +659,7 @@ enum plugin_status plugin_start(const void* parameter)
     }
     else if (folder_select(rb->str(LANG_SELECT_FOLDER),
                            rb->global_settings->tagcache_scan_paths,
-                           sizeof(rb->global_settings->tagcache_scan_paths)))
+                           sizeof(rb->global_settings->tagcache_scan_paths), true))
     {
         return 1;
     }

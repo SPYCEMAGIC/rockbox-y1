@@ -50,6 +50,8 @@ enum tag_type { tag_artist = 0, tag_album, tag_genre, tag_title,
 #define SEEK_LIST_SIZE 32
 
 #define TAGCACHE_MAX_FILTERS 4
+/* Configured paths before canonicalization or volume expansion. */
+#define TAGCACHE_MAX_SCAN_ROOTS 12
 #define TAGCACHE_MAX_CLAUSES 32
 
 /* Tag to be used on untagged files. */

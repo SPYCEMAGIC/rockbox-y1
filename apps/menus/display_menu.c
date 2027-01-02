@@ -192,9 +192,52 @@ MENUITEM_SETTING(invert, &global_settings.invert, NULL);
 MENUITEM_SETTING(flip_display, &global_settings.flip_display, flipdisplay_callback);
 #endif
 
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID) && !defined(HAVE_BACKLIGHT)
+/* Y2 issue 52, reported by adamj02090830. Android owns the display timer. */
+#include "root_menu.h"
+#include "splash.h"
+#include "../firmware/target/hosted/android/brightness-android.h"
+extern const struct menu_item_ex android_brightness_slider_item;
+
+static int choose_display_timeout(void)
+{
+    static const int seconds[] = { 15, 30, 60, 120, 300, 600, 1800 };
+    MENUITEM_STRINGLIST(choices, "Device screen timeout", NULL,
+                        "Keep current", "15 seconds", "30 seconds", "1 minute",
+                        "2 minutes", "5 minutes", "10 minutes", "30 minutes");
+    int current = android_display_timeout(0, 0);
+    if (current < 0)
+    {
+        splash(HZ * 2, "Screen timeout unavailable");
+        return 0;
+    }
+
+    int selected = 0;
+    for (int i = 0; i < (int)ARRAYLEN(seconds); i++)
+        if (current == seconds[i] * 1000)
+            selected = i + 1;
+
+    int choice = do_menu(&choices, &selected, NULL, false);
+    if (choice == MENU_ATTACHED_USB)
+        return choice;
+    if (choice > 0 && choice <= (int)ARRAYLEN(seconds))
+    {
+        int requested = seconds[choice - 1] * 1000;
+        if (requested != current && android_display_timeout(current, requested) != requested)
+            splash(HZ * 2, "Check device screen timeout");
+    }
+    return 0;
+}
+MENUITEM_FUNCTION(display_timeout_item, MENU_FUNC_CHECK_RETVAL, "Screen timeout",
+                  choose_display_timeout, NULL, Icon_NOICON);
+#endif
+
 /* now the actual menu */
 MAKE_MENU(lcd_settings,ID2P(LANG_LCD_MENU),
             NULL, Icon_Display_menu
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID) && !defined(HAVE_BACKLIGHT)
+            ,&android_brightness_slider_item, &display_timeout_item
+#endif
 #ifdef HAVE_BACKLIGHT
             ,&backlight_timeout
 # if CONFIG_CHARGING

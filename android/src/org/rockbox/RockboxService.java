@@ -22,18 +22,13 @@
 
 package org.rockbox;
 
-import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.util.Calendar;
-import java.util.Enumeration;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 import org.rockbox.Helper.Logger;
 import org.rockbox.Helper.MediaButtonReceiver;
 import org.rockbox.Helper.RunForegroundManager;
@@ -67,8 +62,7 @@ import android.util.Log;
 public class RockboxService extends Service
 {
     private static final String Y2_CONFIG_VERSION = "27";
-    private static final String Y2_RESOURCE_VERSION = "y2-player-151";
-    private static final String Y2_RESOURCE_MARKER = "y2_resource_version.txt";
+    private static final String Y2_RESOURCE_VERSION = "y2-player-156";
     private static final String[] Y2_REQUIRED_RESOURCE_FILES = {
         "themes/MacClassic-Dark.cfg",
         "themes/MacClassic.cfg",
@@ -78,6 +72,8 @@ public class RockboxService extends Service
         "backdrops/MacClassic480.bmp",
         "fonts/24-Terminus-Bold.fnt",
         "rocks/demos/pictureflow.rock",
+        "rocks/viewers/db_folder_select.rock",
+        "rocks/viewers/pitch_screen.rock",
         "rocks/demos/pictureflow_emptyslide.bmp",
         "rocks/demos/pictureflow_splash.bmp"
     };
@@ -215,7 +211,6 @@ public class RockboxService extends Service
             {
                 Y2Marker.installUncaughtExceptionHandler();
                 Y2Marker.write(RockboxService.this, "RockboxService:rockbox thread start");
-                final int BUFFER = 8*1024;
                 String rockboxDirPath = "/storage/sdcard0/.rockbox";
                 String rockboxSdDirPath = rockboxDirPath;
 
@@ -228,10 +223,11 @@ public class RockboxService extends Service
                 File systemLibMisc = new File("/system/lib/libmisc.so");
                 File libMisc = appLibMisc.exists() ? appLibMisc : systemLibMisc;
                 File rockboxInfoFile = new File(rockboxSdDirPath, "rockbox-info.txt");
-                File resourceMarkerFile = new File(rockboxSdDirPath, Y2_RESOURCE_MARKER);
+                File resourceMarkerFile = new File(rockboxSdDirPath, Y2Resources.MARKER);
                 boolean resourcesCurrent =
                         Y2_RESOURCE_VERSION.equals(readFirstLine(resourceMarkerFile));
-                boolean requiredResourcesPresent = requiredResourcesPresent(new File(rockboxSdDirPath));
+                boolean requiredResourcesPresent = resourcesCurrent && Y2Resources.ready(
+                        libMisc, new File(rockboxSdDirPath), Y2_REQUIRED_RESOURCE_FILES);
                 boolean doExtract = !resourcesCurrent || !requiredResourcesPresent;
                 Y2Marker.write(RockboxService.this,
                         "ResourceCheck: decision=" + (doExtract ? "extract" : "skip")
@@ -268,59 +264,18 @@ public class RockboxService extends Service
                 if (doExtract)
                 {
                     Y2Marker.write(RockboxService.this, "RockboxService:extract begin");
-                    boolean extractToSd = false;
-                    if(rockboxInfoFile.exists()) {
-                        extractToSd = true;
-                        Logger.d("extracting resources to SD card");
-                    }
-                    else {
-                        Logger.d("extracting resources to internal memory");
-                    }
                     try
                     {
-                        Bundle progressData = new Bundle();
-                        byte data[] = new byte[BUFFER];
-                        ZipFile zipfile = new ZipFile(libMisc);
-                        Enumeration<? extends ZipEntry> e = zipfile.entries();
-                        progressData.putInt("max", zipfile.size());
-
-                        while(e.hasMoreElements())
-                        {
-                           ZipEntry entry = (ZipEntry) e.nextElement();
-                           if (!entry.isDirectory())
-                           {
-                               String name = entry.getName();
-                               if (!name.startsWith(".rockbox/") || name.length() <= 9)
-                                   throw new IOException("Unexpected resource prefix");
-                               File root = new File(!extractToSd || name.startsWith(".rockbox/rocks/")
-                                       ? rockboxDirPath : rockboxSdDirPath).getCanonicalFile();
-                               File file = new File(root, name.substring(9));
-                               if (!file.getCanonicalPath().startsWith(root.getPath() + File.separator)
-                                       || !file.getCanonicalFile().equals(file))
-                                   throw new IOException("Unexpected resource destination");
-                               /* Create the parent folders if necessary */
-                               File folder = new File(file.getParent());
-                               if (!folder.exists())
-                                   folder.mkdirs();
-
-                               /* Extract file */
-                               BufferedInputStream is = new BufferedInputStream(zipfile.getInputStream(entry), BUFFER);
-                               FileOutputStream fos = new FileOutputStream(file);
-                               BufferedOutputStream dest = new BufferedOutputStream(fos, BUFFER);
-
-                               int count;
-                               while ((count = is.read(data, 0, BUFFER)) != -1)
-                                  dest.write(data, 0, count);
-
-                               dest.flush();
-                               dest.close();
-                               is.close();
-                           }
-
-                           progressData.putInt("value", progressData.getInt("value", 0) + 1);
-                           putResult(RESULT_LIB_LOAD_PROGRESS, progressData);
-                        }
-                        writeTextFile(resourceMarkerFile, Y2_RESOURCE_VERSION + "\n");
+                        final Bundle progressData = new Bundle();
+                        Y2Resources.install(libMisc, new File(rockboxSdDirPath),
+                                Y2_RESOURCE_VERSION, Y2_REQUIRED_RESOURCE_FILES,
+                                new Y2Resources.Progress() {
+                                    public void update(int current, int total) {
+                                        progressData.putInt("max", total);
+                                        progressData.putInt("value", current);
+                                        putResult(RESULT_LIB_LOAD_PROGRESS, progressData);
+                                    }
+                                });
                         Y2Marker.write(RockboxService.this, "RockboxService:extract complete");
                     } catch(Exception e) {
                         Logger.d("Exception when unzipping", e);
@@ -418,46 +373,17 @@ public class RockboxService extends Service
     private native void main();
 
     private boolean shouldWriteDefaultConfig(File rockboxConfig) {
-        if (!rockboxConfig.exists())
-            return true;
-
-        BufferedReader reader = null;
-        boolean generated = false;
-        boolean current = false;
         try {
-            reader = new BufferedReader(new FileReader(rockboxConfig));
-            String line;
-            int lines = 0;
-            while ((line = reader.readLine()) != null && lines < 20) {
-                if ("# config generated by RockboxService".equals(line))
-                    generated = true;
-                if (line.startsWith("# y2 config version: ")
-                        && line.endsWith(Y2_CONFIG_VERSION))
-                    current = true;
-                lines++;
-            }
-        } catch (Exception e) {
-            Y2Marker.write(this, "RockboxService:default config probe exception", e);
+            return Y2Resources.needsDefaults(rockboxConfig, "config", Y2_CONFIG_VERSION);
+        } catch (IOException e) {
+            Y2Marker.write(this, "RockboxService:settings probe exception", e);
             return false;
-        } finally {
-            if (reader != null) {
-                try {
-                    reader.close();
-                } catch (IOException ignored) {
-                }
-            }
         }
-
-        boolean shouldWrite = generated && !current;
-        Y2Marker.write(this, "RockboxService:shouldWriteDefaultConfig generated="
-                + generated + " current=" + current + " targetVersion="
-                + Y2_CONFIG_VERSION + " shouldWrite=" + shouldWrite);
-        return shouldWrite;
     }
 
     private void writeDefaultConfig(File rockboxConfig) throws IOException {
-        OutputStreamWriter strm = new OutputStreamWriter(new FileOutputStream(rockboxConfig));
-        try {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (OutputStreamWriter strm = new OutputStreamWriter(bytes, "UTF-8")) {
             strm.write("# config generated by RockboxService\n");
             strm.write("# y2 config version: " + Y2_CONFIG_VERSION + "\n");
             strm.write("volume: -75\n");
@@ -496,9 +422,8 @@ public class RockboxService extends Service
             strm.write("qs bottom: -\n");
             strm.write("lang: /.rockbox/langs/" + getString(R.string.rockbox_language_file) + "\n");
             strm.write("wheel vibration intensity: 5\n");
-        } finally {
-            strm.close();
         }
+        Y2Resources.publishSettings(rockboxConfig, bytes.toByteArray());
     }
 
     private void writeDefaultShortcuts() {
@@ -513,9 +438,8 @@ public class RockboxService extends Service
             return;
         }
 
-        OutputStreamWriter strm = null;
-        try {
-            strm = new OutputStreamWriter(new FileOutputStream(shortcuts));
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (OutputStreamWriter strm = new OutputStreamWriter(bytes, "UTF-8")) {
             strm.write("# shortcuts generated by RockboxService\n");
             strm.write("# y2 shortcuts version: " + Y2_CONFIG_VERSION + "\n");
             writeShortcut(strm, "separator", "", "Music");
@@ -525,53 +449,26 @@ public class RockboxService extends Service
             writeShortcut(strm, "playlist menu", "/storage/sdcard1/Music/", "Play SD Music...");
             writeShortcut(strm, "playlist menu", "/storage/sdcard0/Music/", "Play Internal Music...");
             writeShortcut(strm, "setting", "shuffle", "Shuffle");
+        } catch (IOException e) {
+            Y2Marker.write(this, "RockboxService:shortcuts rendering exception", e);
+            return;
+        }
+        try {
+            if (!Y2Resources.publishSettings(shortcuts, bytes.toByteArray())) return;
             Y2Marker.write(this, "RockboxService:shortcuts written path="
                     + shortcuts.getAbsolutePath());
         } catch (Exception e) {
             Y2Marker.write(this, "RockboxService:shortcuts exception", e);
-        } finally {
-            if (strm != null) {
-                try {
-                    strm.close();
-                } catch (IOException ignored) {
-                }
-            }
         }
     }
 
     private boolean shouldWriteDefaultShortcuts(File shortcuts) {
-        BufferedReader reader = null;
-        boolean generated = false;
-        boolean current = false;
         try {
-            reader = new BufferedReader(new FileReader(shortcuts));
-            String line;
-            int lines = 0;
-            while ((line = reader.readLine()) != null && lines < 20) {
-                if ("# shortcuts generated by RockboxService".equals(line))
-                    generated = true;
-                if (line.startsWith("# y2 shortcuts version: ")
-                        && line.endsWith(Y2_CONFIG_VERSION))
-                    current = true;
-                lines++;
-            }
-        } catch (Exception e) {
-            Y2Marker.write(this, "RockboxService:shortcuts probe exception", e);
+            return Y2Resources.needsDefaults(shortcuts, "shortcuts", Y2_CONFIG_VERSION);
+        } catch (IOException e) {
+            Y2Marker.write(this, "RockboxService:settings probe exception", e);
             return false;
-        } finally {
-            if (reader != null) {
-                try {
-                    reader.close();
-                } catch (IOException ignored) {
-                }
-            }
         }
-
-        boolean shouldWrite = generated && !current;
-        Y2Marker.write(this, "RockboxService:shouldWriteDefaultShortcuts generated="
-                + generated + " current=" + current + " targetVersion="
-                + Y2_CONFIG_VERSION + " shouldWrite=" + shouldWrite);
-        return shouldWrite;
     }
 
     private static void writeShortcut(OutputStreamWriter strm, String type,
@@ -596,7 +493,7 @@ public class RockboxService extends Service
         File rbDir = new File(external, ".rockbox");
         logFile("config", new File(rbDir, "config.cfg"));
         logFile("shortcuts", new File(rbDir, "shortcuts.txt"));
-        logFile("resource-marker", new File(rbDir, Y2_RESOURCE_MARKER));
+        logFile("resource-marker", new File(rbDir, Y2Resources.MARKER));
         logFile("database_idx", new File(rbDir, "database_idx.tcd"));
         logFile("database_tmp", new File(rbDir, "database_tmp.tcd"));
         for (int i = 0; i <= 12; i++)
@@ -619,21 +516,6 @@ public class RockboxService extends Service
         logDirectory("rockbox-themes", new File(rbDir, "themes"));
         logDirectory("stock-internal-themes", new File("/storage/sdcard0/Themes"));
         logDirectory("stock-sd-themes", new File("/storage/sdcard1/Themes"));
-    }
-
-    private boolean requiredResourcesPresent(File rbDir) {
-        boolean present = true;
-        for (int i = 0; i < Y2_REQUIRED_RESOURCE_FILES.length; i++) {
-            File file = new File(rbDir, Y2_REQUIRED_RESOURCE_FILES[i]);
-            boolean exists = file.isFile() && file.length() > 0;
-            Y2Marker.write(this, "ResourceCheck: requiredFile path="
-                    + file.getAbsolutePath()
-                    + " exists=" + exists
-                    + " size=" + (exists ? file.length() : -1));
-            if (!exists)
-                present = false;
-        }
-        return present;
     }
 
     private static String resourceDecisionReason(boolean resourcesCurrent,
@@ -777,19 +659,6 @@ public class RockboxService extends Service
         }
     }
 
-    private static void writeTextFile(File file, String text) throws IOException {
-        File parent = file.getParentFile();
-        if (parent != null && !parent.exists())
-            parent.mkdirs();
-
-        OutputStreamWriter writer = new OutputStreamWriter(new FileOutputStream(file));
-        try {
-            writer.write(text);
-        } finally {
-            writer.close();
-        }
-    }
-
     private String chooseStartDirectory() {
         String[] candidates = {
             "/storage/sdcard1/Music",
@@ -873,6 +742,29 @@ public class RockboxService extends Service
             brightnessController = new BrightnessController();
         }
         return brightnessController.getBrightnessPercent();
+    }
+
+    // Zero reads the device-wide value. Only explicit menu choices write it.
+    public int displayTimeout(int expectedMs, int requestedMs)
+    {
+        try {
+            android.content.ContentResolver resolver = getContentResolver();
+            String key = android.provider.Settings.System.SCREEN_OFF_TIMEOUT;
+            int current = android.provider.Settings.System.getInt(resolver, key, -1);
+            if (requestedMs == 0) return current;
+            if (current < 0 || current != expectedMs) return -1;
+            switch (requestedMs) {
+                case 15000: case 30000: case 60000: case 120000:
+                case 300000: case 600000: case 1800000:
+                    break;
+                default: return -1;
+            }
+            if (!android.provider.Settings.System.putInt(resolver, key, requestedMs))
+                return -1;
+            return android.provider.Settings.System.getInt(resolver, key, -1);
+        } catch (RuntimeException unavailable) {
+            return -1;
+        }
     }
 
     /* Android external apps methods for JNI interface */

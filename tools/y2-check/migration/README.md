@@ -7,7 +7,30 @@ All writes stay in a temporary directory. The child processes that exit with 73
 simulate loss of the installer before marker commit. A retry must repair shipped
 files, preserve customised themes and retain the old partial backdrop for recovery.
 
-This is an isolated host prototype for Y2-Rockbox #44. Android does not run it.
-Before adoption, measure startup reads on slow storage, review concurrent writes,
+The host fixture compiles the same Y2Resources.java that the Android service calls.
+Before release, measure startup reads on slow storage, review concurrent writes,
 test downgrade across app versions, and verify a restored backup on the target.
 A process exit does not simulate loss of filesystem write caches.
+
+## Regression checks
+
+From the player root with Python 3, JDK 17 and Clang on macOS run these host checks.
+They use temporary files and simulated Android calls.
+
+```sh
+for check in lcd_menu folder_paths config_lines settings native_save; do
+  python3 -B "tools/y2-check/$check.py" || exit 1
+done
+```
+
+For a cross-version test, build the [155 reference](https://github.com/SPYCEMAGIC/rockbox-y1/tree/e5bb46e0295da8f503068664879aa07ed3d2ccdc)
+and the current revision using the [unsigned build instructions](../../y2-build/README.md).
+Set OLD and NEW to the respective local APK paths. Use only trusted local builds.
+
+```sh
+python3 -B tools/y2-check/upgrade.py "$OLD" "$NEW"
+python3 -B tools/y2-check/reload.py "$OLD" "$NEW"
+```
+
+These tests use the two resource bundles with the current installer. They simulate
+an earlier marker, restart and a failed settings promotion. They do not run the old Android app.

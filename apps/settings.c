@@ -28,6 +28,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <limits.h>
+#include <errno.h>
 #include "inttypes.h"
 #include "config.h"
 #include "rbpaths.h"
@@ -125,14 +126,99 @@ static char *debug_get_flags(uint32_t flags);
 #endif
 static void debug_available_settings(void);
 
-static void rename_temp_file(const char *tempfile,
-                            const char *file,
-                            const char *oldfile)
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID)
+/* Keep the current pathname live until the final atomic replacement.
+ * Otherwise Java can recreate defaults after a crash between two renames,
+ * and the next promotion replaces the user's backup with those defaults. */
+static bool snapshot_settings(const char *file, const char *oldfile,
+                              const char *scratch)
 {
-    /* if tempfile does not exist -- Return
-     * if oldfile is supplied     -- Rename file to oldfile
-     * if tempfile does exist     -- Rename tempfile to file
-    */
+    int src = open(file, O_RDONLY);
+    if (src < 0)
+        return false;
+    remove(scratch);
+    int dst = open(scratch, O_CREAT | O_EXCL | O_WRONLY, 0666);
+    if (dst < 0)
+    {
+        close(src);
+        return false;
+    }
+
+    char buf[512];
+    ssize_t n;
+    while ((n = read(src, buf, sizeof(buf))) > 0)
+        if (write(dst, buf, n) != n)
+            break;
+
+    bool ok = n == 0 && fsync(dst) == 0;
+    if (close(src) != 0)
+        ok = false;
+    if (close(dst) != 0)
+        ok = false;
+    if (ok && rename(scratch, oldfile) == 0)
+        return true;
+    remove(scratch);
+    return false;
+}
+
+enum startup_source { USE_LIVE, USE_PENDING, PRESERVE_PENDING };
+static enum startup_source config_source, resume_source;
+
+static void rename_temp_file(const char *tempfile, const char *file, const char *oldfile)
+{
+    bool config = !strcmp(tempfile, CONFIGFILE_TEMP);
+    enum startup_source *source = config ? &config_source : &resume_source;
+    *source = PRESERVE_PENDING;
+    int fd = open(tempfile, O_RDONLY);
+    if (fd < 0)
+    {
+        if (errno == ENOENT)
+            *source = USE_LIVE;
+        return;
+    }
+
+    /* Never mistake a seek or read error for a disposable torn legacy file. */
+    off_t size = lseek(fd, 0, SEEK_END);
+    char last = 0;
+    bool readable = size == 0 || (size > 0 && lseek(fd, -1, SEEK_END) >= 0 &&
+                                  read(fd, &last, 1) == 1);
+    if (close(fd) != 0 || !readable)
+        return;
+    if (last != '\n')
+    {
+        *source = USE_LIVE;
+        return;
+    }
+
+    /* Even when storage is full the latest completed save can be read
+     * in place. Never autosave stale live state over an unread pending file. */
+    *source = USE_PENDING;
+    const char *scratch = config ? CONFIGFILE_TEMP ".writing" : RESUMEFILE_TEMP ".writing";
+    if (oldfile && file_exists(file) && !snapshot_settings(file, oldfile, scratch))
+        return;
+    if (rename(tempfile, file) == 0)
+        *source = USE_LIVE;
+}
+
+static void load_startup_file(enum startup_source *source,
+                              const char *live, const char *pending)
+{
+    if (*source == USE_PENDING)
+    {
+        if (settings_load_config(pending, false))
+            *source = USE_LIVE;
+        else
+            *source = PRESERVE_PENDING;
+    }
+    else if (!settings_load_config(live, false) && errno != ENOENT)
+    {
+        /* A promoted save may have become unreadable during startup. */
+        *source = PRESERVE_PENDING;
+    }
+}
+#else
+static void rename_temp_file(const char *tempfile, const char *file, const char *oldfile)
+{
     if (file_exists(tempfile))
     {
         if (oldfile != NULL && file_exists(file))
@@ -140,6 +226,7 @@ static void rename_temp_file(const char *tempfile,
         rename(tempfile, file);
     }
 }
+#endif
 #endif /* ndef ROCKBOX_NO_TEMP_SETTINGS_FILE */
 
 const char* setting_get_cfgvals(const struct settings_list *setting)
@@ -195,8 +282,13 @@ void settings_load(void)
     rename_temp_file(RESUMEFILE_TEMP, RESUMEFILE, RESUMEFILE".old");
     rename_temp_file(CONFIGFILE_TEMP, CONFIGFILE, CONFIGFILE".old");
 
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID) && !defined(ROCKBOX_NO_TEMP_SETTINGS_FILE)
+    load_startup_file(&config_source, CONFIGFILE, CONFIGFILE_TEMP);
+    load_startup_file(&resume_source, RESUMEFILE, RESUMEFILE_TEMP);
+#else
     settings_load_config(CONFIGFILE, false); /* load user_settings items */
     settings_load_config(RESUMEFILE, false); /* load system_status items */
+#endif
 
     /* fixed settings file has final say on user_settings AND system_status items */
     settings_load_config(FIXEDSETTINGSFILE, false);
@@ -399,15 +491,50 @@ bool settings_load_config(const char* file, bool apply)
     if (fd < 0)
         return false;
 
-    while (read_line(fd, line, sizeof line) > 0)
+    /* read_line can return multiple fragments for a single long record.
+     * Never interpret an overflow suffix as a separate setting. */
+    char chunk[32];
+    size_t used = 0;
+    bool discard = false;
+    ssize_t count;
+    do
     {
-        char *name, *value;
-        if (!settings_parseline(line, &name, &value))
-            continue;
-        string_to_cfg(name, value, &theme_changed);
-    } /* while(...) */
+        count = read(fd, chunk, sizeof(chunk));
+        if (count < 0)
+            break;
+        /* Supply a final delimiter for files without a trailing newline. */
+        if (!count)
+            chunk[0] = '\n';
+        for (ssize_t i = 0; i < (count ? count : 1); ++i)
+        {
+            char c = chunk[i];
+            if (c == '\n')
+            {
+                if (!discard && used)
+                {
+                    char *name, *value;
+                    line[used] = '\0';
+                    if (settings_parseline(line, &name, &value))
+                        string_to_cfg(name, value, &theme_changed);
+                }
+                used = 0;
+                discard = false;
+            }
+            else if (c != '\r' && !discard)
+            {
+                if (!c || used == sizeof(line) - 1)
+                    discard = true;
+                else
+                    line[used++] = c;
+            }
+        }
+    } while (count > 0);
 
-    close(fd);
+    if (close(fd) != 0 || count < 0)
+    {
+        errno = EIO;
+        return false;
+    }
     if (apply)
     {
         settings_save();
@@ -558,20 +685,52 @@ static bool is_changed(const struct settings_list *setting)
     return true;
 }
 
+/* Android promotes .new on next launch. Never truncate a pending save
+ * until its successor is complete, synced and closed. Other targets and
+ * manually named exports retain their existing paths. */
+#if (CONFIG_PLATFORM & PLATFORM_ANDROID) && !defined(ROCKBOX_NO_TEMP_SETTINGS_FILE)
+#define Y2_STAGED_SETTINGS
+static const char *settings_stage(const char *filename)
+{
+    if (!strcmp(filename, CONFIGFILE_TEMP))
+        return CONFIGFILE_TEMP ".writing";
+    if (!strcmp(filename, RESUMEFILE_TEMP))
+        return RESUMEFILE_TEMP ".writing";
+    return NULL;
+}
+#endif
+
 static bool settings_write_config(const char* filename, int options)
 {
     logf("%s\r\n", __func__);
     int i;
     int fd;
     char value[MAX_PATH];
-    fd = open(filename,O_CREAT|O_TRUNC|O_WRONLY, 0666);
+#ifdef Y2_STAGED_SETTINGS
+    const char *stage = settings_stage(filename);
+    if (stage)
+    {
+        if ((!strcmp(filename, CONFIGFILE_TEMP) ? config_source : resume_source) != USE_LIVE)
+            return false;
+        /* Discard only the uncommitted scratch entry. Exclusive creation
+         * prevents following a link at the staging path. */
+        remove(stage);
+        fd = open(stage, O_CREAT|O_EXCL|O_WRONLY, 0666);
+    }
+    else
+#endif
+        fd = open(filename,O_CREAT|O_TRUNC|O_WRONLY, 0666);
     if (fd < 0)
         return false;
 
     if (options != SETTINGS_SAVE_RESUMEINFO)
     {
-        fdprintf(fd, "# .cfg file created by rockbox %s - "
-                 "http://www.rockbox.org\r\n\r\n", rbversion);
+        int written = fdprintf(fd, "# .cfg file created by rockbox %s - "
+                               "http://www.rockbox.org\r\n\r\n", rbversion);
+        /* fdprintf returns the number actually written, even on short I/O. */
+        if (written < 0 || (size_t)written != strlen(rbversion) +
+                sizeof("# .cfg file created by rockbox  - http://www.rockbox.org\r\n\r\n") - 1)
+            goto failed;
     }
 
     for(i=0; i<nb_settings; i++)
@@ -620,10 +779,30 @@ static bool settings_write_config(const char* filename, int options)
         cfg_to_string(setting, value, MAX_PATH);
         logf("Written: '%s: %s'\r\n",setting->cfg_name, value);
 
-        fdprintf(fd,"%s: %s\r\n",setting->cfg_name,value);
+        int written = fdprintf(fd,"%s: %s\r\n",setting->cfg_name,value);
+        if (written < 0 || (size_t)written != strlen(setting->cfg_name) + strlen(value) + 4)
+            goto failed;
     } /* for(...) */
-    close(fd);
+#ifdef Y2_STAGED_SETTINGS
+    if (stage && fsync(fd) != 0)
+        goto failed;
+#endif
+    if (close(fd) != 0)
+        goto closed_failure;
+#ifdef Y2_STAGED_SETTINGS
+    if (stage && rename(stage, filename) != 0)
+        goto closed_failure;
+#endif
     return true;
+
+failed:
+    close(fd);
+closed_failure:
+#ifdef Y2_STAGED_SETTINGS
+    if (stage)
+        remove(stage);
+#endif
+    return false;
 }
 
 static void flush_global_status_callback(void)
